@@ -26,6 +26,9 @@
 #include "parser/parser.h"
 #include "parser/scansup.h"
 
+/* Hook for plugins to get control in raw_parser() */
+raw_parser_hook_type raw_parser_hook = NULL;
+
 static bool check_uescapechar(unsigned char escape);
 static char *str_udeescape(const char *str, char escape,
 						   int position, core_yyscan_t yyscanner);
@@ -37,9 +40,29 @@ static char *str_udeescape(const char *str, char escape,
  *
  * Returns a list of raw (un-analyzed) parse trees.  The contents of the
  * list have the form required by the specified RawParseMode.
+ *
+ * Note to plugin authors: raw_parser_hook runs during raw lexical/syntactic
+ * parsing, including inside aborted transactions and before locks or snapshots
+ * are acquired.  A hook implementation MUST:
+ *   1. Perform no catalog, table, syscache, SPI, or snapshot access.
+ *   2. Respect RawParseMode (returning a List of RawStmt, or TypeName for
+ *      RAW_PARSE_TYPE_NAME).
+ *   3. Ensure every returned RawStmt's stmt_location and stmt_len, as well as
+ *      node ParseLoc offsets, refer to valid byte bounds within the original
+ *      input string 'str' (required by CleanQuerytext and error reporting).
+ *   4. Chain to the previous raw_parser_hook (or standard_raw_parser) for
+ *      inputs it does not handle.
  */
 List *
 raw_parser(const char *str, RawParseMode mode)
+{
+	if (raw_parser_hook)
+		return (*raw_parser_hook) (str, mode);
+	return standard_raw_parser(str, mode);
+}
+
+List *
+standard_raw_parser(const char *str, RawParseMode mode)
 {
 	core_yyscan_t yyscanner;
 	base_yy_extra_type yyextra;
