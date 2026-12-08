@@ -24,7 +24,7 @@
 #include "catalog/pg_constraint_d.h"
 #include "catalog/pg_default_acl_d.h"
 #include "catalog/pg_proc_d.h"
-#include "catalog/pg_propgraph_element_d.h"
+#include "catalog/pg_propgraph_d.h"
 #include "catalog/pg_publication_d.h"
 #include "catalog/pg_statistic_ext_d.h"
 #include "catalog/pg_subscription_d.h"
@@ -1808,20 +1808,17 @@ describeOneTableDetails(const char *schemaname,
 
 		printfPQExpBuffer(&buf, "/* %s */\n", _("Get property graph information"));
 		appendPQExpBuffer(&buf,
-						  "SELECT e.pgealias AS \"%s\","
+						  "SELECT e.alias AS \"%s\","
 						  "\n     pg_catalog.quote_ident(n.nspname) || '.' ||"
 						  "\n          pg_catalog.quote_ident(c.relname) AS \"%s\","
-						  "\n     case e.pgekind when " CppAsString2(PGEKIND_VERTEX) " then 'vertex'"
-						  "\n                    when " CppAsString2(PGEKIND_EDGE) " then 'edge' end AS \"%s\","
-						  "\n     s.pgealias as \"%s\","
-						  "\n     d.pgealias as \"%s\""
-						  "\n FROM pg_catalog.pg_propgraph_element e"
-						  "\n      INNER JOIN pg_catalog.pg_class c ON c.oid = e.pgerelid"
+						  "\n     case e.kind when " CppAsString2(PGEKIND_VERTEX) " then 'vertex'"
+						  "\n                 when " CppAsString2(PGEKIND_EDGE) " then 'edge' end AS \"%s\","
+						  "\n     e.src_vertex as \"%s\","
+						  "\n     e.dest_vertex as \"%s\""
+						  "\n FROM pg_catalog.pg_get_propgraph_elements('%s'::pg_catalog.oid) e"
+						  "\n      INNER JOIN pg_catalog.pg_class c ON c.oid = e.relid"
 						  "\n      INNER JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid"
-						  "\n      LEFT JOIN pg_catalog.pg_propgraph_element s ON e.pgesrcvertexid = s.oid"
-						  "\n      LEFT JOIN pg_catalog.pg_propgraph_element d ON e.pgedestvertexid = d.oid"
-						  "\n WHERE e.pgepgid = '%s'"
-						  "\n ORDER BY e.pgealias",
+						  "\n ORDER BY e.alias",
 						  gettext_noop("Element Alias"),
 						  gettext_noop("Element Table"),
 						  gettext_noop("Element Kind"),

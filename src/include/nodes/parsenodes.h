@@ -4340,6 +4340,62 @@ typedef struct AlterPropGraphStmt
 	List	   *drop_properties;
 } AlterPropGraphStmt;
 
+/*
+ * Serialized parse-tree representation of a PROPERTY GRAPH definition,
+ * stored in pg_propgraph.pgdef as pg_node_tree (analogous to pg_rewrite
+ * for VIEW definitions).
+ */
+typedef struct PropertyGraphPropertyDef
+{
+	NodeTag		type;
+	char	   *propname;		/* property name */
+	Node	   *expr;			/* analyzed expression (Vars have varno = 1) */
+} PropertyGraphPropertyDef;
+
+typedef struct PropertyGraphLabelDef
+{
+	NodeTag		type;
+	char	   *labelname;		/* label name */
+	List	   *properties;		/* List of PropertyGraphPropertyDef */
+} PropertyGraphLabelDef;
+
+typedef struct PropertyGraphElementDef
+{
+	NodeTag		type;
+	char	   *alias;			/* element alias (unique within graph) */
+	Oid			relid;			/* OID of underlying vertex/edge relation */
+	char		kind;			/* PGEKIND_VERTEX ('v') or PGEKIND_EDGE ('e') */
+	List	   *key_attnums;	/* IntList of AttrNumber in relid */
+	List	   *labels;			/* List of PropertyGraphLabelDef */
+
+	/* Edge-only fields (NULL/NIL for vertices): */
+	char	   *src_vertex;		/* alias of source vertex element */
+	List	   *src_key_attnums;	/* IntList of AttrNumber in edge relid */
+	List	   *src_ref_attnums;	/* IntList of AttrNumber in source vertex */
+	List	   *src_eqops;		/* OidList of equality operator OIDs */
+
+	char	   *dest_vertex;	/* alias of destination vertex element */
+	List	   *dest_key_attnums;	/* IntList of AttrNumber in edge relid */
+	List	   *dest_ref_attnums;	/* IntList of AttrNumber in dest vertex */
+	List	   *dest_eqops;		/* OidList of equality operator OIDs */
+} PropertyGraphElementDef;
+
+typedef struct PropertyGraphPropInfo
+{
+	NodeTag		type;
+	char	   *propname;		/* graph-wide property name */
+	Oid			typid;			/* unified property data type OID */
+	int32		typmod;			/* unified property typmod */
+	Oid			collation;		/* unified property collation OID */
+} PropertyGraphPropInfo;
+
+typedef struct PropertyGraphDef
+{
+	NodeTag		type;
+	List	   *elements;		/* List of PropertyGraphElementDef */
+	List	   *properties;		/* List of PropertyGraphPropInfo */
+} PropertyGraphDef;
+
 /* ----------------------
  *	CREATE TRANSFORM Statement
  * ----------------------

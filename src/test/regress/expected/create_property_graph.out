@@ -28,19 +28,15 @@ CREATE PROPERTY GRAPH g2
 -- test dependencies/object descriptions
 DROP TABLE t1;  -- fail
 ERROR:  cannot drop table t1 because other objects depend on it
-DETAIL:  vertex t1 of property graph g2 depends on table t1
-edge e1 of property graph g2 depends on table t1
-edge e2 of property graph g2 depends on table t1
+DETAIL:  property graph g2 depends on table t1
 HINT:  Use DROP ... CASCADE to drop the dependent objects too.
 ALTER TABLE t1 DROP COLUMN b;  -- non-key column; fail
 ERROR:  cannot drop column b of table t1 because other objects depend on it
-DETAIL:  property b of label t1 of vertex t1 of property graph g2 depends on column b of table t1
+DETAIL:  property graph g2 depends on column b of table t1
 HINT:  Use DROP ... CASCADE to drop the dependent objects too.
 ALTER TABLE t1 DROP COLUMN a;  -- key column; fail
 ERROR:  cannot drop column a of table t1 because other objects depend on it
-DETAIL:  vertex t1 of property graph g2 depends on column a of table t1
-edge e1 of property graph g2 depends on column a of table t1
-edge e2 of property graph g2 depends on column a of table t1
+DETAIL:  property graph g2 depends on column a of table t1
 HINT:  Use DROP ... CASCADE to drop the dependent objects too.
 -- like g2 but assembled with ALTER
 CREATE PROPERTY GRAPH g3;
@@ -66,11 +62,11 @@ HINT:  Every element must have at least one label.
 -- Restore the dropped label for further tests
 ALTER PROPERTY GRAPH g3 ALTER VERTEX TABLE t3 ADD LABEL t3l2 PROPERTIES ALL COLUMNS;
 ALTER PROPERTY GRAPH g3 DROP VERTEX TABLES (t2);  -- fail
-ERROR:  cannot drop vertex t2 of property graph g3 because other objects depend on it
-DETAIL:  edge e1 of property graph g3 depends on vertex t2 of property graph g3
+ERROR:  cannot drop vertex table "t2" because other objects depend on it
+DETAIL:  edge table "e1" of property graph "g3" depends on vertex table "t2"
 HINT:  Use DROP ... CASCADE to drop the dependent objects too.
 ALTER PROPERTY GRAPH g3 DROP VERTEX TABLES (t2) CASCADE;
-NOTICE:  drop cascades to edge e1 of property graph g3
+NOTICE:  drop cascades to edge table "e1" of property graph "g3"
 ALTER PROPERTY GRAPH g3 DROP EDGE TABLES (e2);
 CREATE PROPERTY GRAPH g4
     VERTEX TABLES (
@@ -183,7 +179,7 @@ CREATE PROPERTY GRAPH gx
 ERROR:  property "p1" data type mismatch: text vs. integer
 DETAIL:  In a property graph, a property of the same name has to have the same data type in each label.
 ALTER PROPERTY GRAPH g2 ALTER VERTEX TABLE t1 ADD LABEL foo PROPERTIES (b AS k);  -- type mismatch
-ERROR:  property "k" data type mismatch: integer vs. text
+ERROR:  property "k" data type mismatch: text vs. integer
 DETAIL:  In a property graph, a property of the same name has to have the same data type in each label.
 CREATE TABLE t1x (a int, b varchar(10));
 CREATE TABLE t2x (i int, j varchar(15));
@@ -219,9 +215,9 @@ CREATE PROPERTY GRAPH gx
     VERTEX TABLES (
         t1 KEY (a) LABEL l1 LABEL l1  -- duplicate label on element
     );
-ERROR:  label "l1" already exists
+ERROR:  element "t1" already has label "l1"
 ALTER PROPERTY GRAPH g4 ALTER VERTEX TABLE t3 ADD LABEL t3l1 NO PROPERTIES;  -- duplicate label on element
-ERROR:  label "t3l1" already exists
+ERROR:  element "t3" already has label "t3l1"
 CREATE PROPERTY GRAPH gx
     VERTEX TABLES (
         t1 KEY (a) LABEL l1 PROPERTIES (a, a AS aa),
@@ -726,104 +722,26 @@ CREATE TEMPORARY VIEW deps_tree AS
 SELECT pg_describe_object(classid, objid, objsubid) as obj,
        pg_describe_object(refclassid, refobjid, refobjsubid) as refobj
     FROM deps_tree ORDER BY 1, 2;
-                           obj                            |                   refobj                   
-----------------------------------------------------------+--------------------------------------------
- edge e of property graph gt                              | property graph gt
- edge e of property graph gt                              | vertex v1 of property graph gt
- edge e of property graph gt                              | vertex v2 of property graph gt
- label e of edge e of property graph gt                   | edge e of property graph gt
- label e of edge e of property graph gt                   | label e of property graph gt
- label e of property graph gt                             | property graph gt
- label v1 of property graph gt                            | property graph gt
- label v1 of vertex v1 of property graph gt               | label v1 of property graph gt
- label v1 of vertex v1 of property graph gt               | vertex v1 of property graph gt
- label v2 of property graph gt                            | property graph gt
- label v2 of vertex v2 of property graph gt               | label v2 of property graph gt
- label v2 of vertex v2 of property graph gt               | vertex v2 of property graph gt
- property a of label v1 of vertex v1 of property graph gt | label v1 of vertex v1 of property graph gt
- property a of label v1 of vertex v1 of property graph gt | property a of property graph gt
- property a of property graph gt                          | property graph gt
- property b of label v1 of vertex v1 of property graph gt | label v1 of vertex v1 of property graph gt
- property b of label v1 of vertex v1 of property graph gt | property b of property graph gt
- property b of property graph gt                          | property graph gt
- property c of label e of edge e of property graph gt     | label e of edge e of property graph gt
- property c of label e of edge e of property graph gt     | property c of property graph gt
- property c of property graph gt                          | property graph gt
- property k1 of label e of edge e of property graph gt    | label e of edge e of property graph gt
- property k1 of label e of edge e of property graph gt    | property k1 of property graph gt
- property k1 of property graph gt                         | property graph gt
- property k2 of label e of edge e of property graph gt    | label e of edge e of property graph gt
- property k2 of label e of edge e of property graph gt    | property k2 of property graph gt
- property k2 of property graph gt                         | property graph gt
- property m of label v2 of vertex v2 of property graph gt | label v2 of vertex v2 of property graph gt
- property m of label v2 of vertex v2 of property graph gt | property m of property graph gt
- property m of property graph gt                          | property graph gt
- property n of label v2 of vertex v2 of property graph gt | label v2 of vertex v2 of property graph gt
- property n of label v2 of vertex v2 of property graph gt | property n of property graph gt
- property n of property graph gt                          | property graph gt
- vertex v1 of property graph gt                           | property graph gt
- vertex v2 of property graph gt                           | property graph gt
-(35 rows)
+        obj        |      refobj       
+-------------------+-------------------
+ property graph gt | property graph gt
+(1 row)
 
 SELECT (pg_identify_object_as_address(classid, objid, objsubid)).*
     FROM (SELECT DISTINCT classid, objid, objsubid FROM deps_tree)
     ORDER BY 1, 2, 3;
-             type              |               object_names               | object_args 
--------------------------------+------------------------------------------+-------------
- property graph element        | {create_property_graph_tests,gt,e}       | {}
- property graph element        | {create_property_graph_tests,gt,v1}      | {}
- property graph element        | {create_property_graph_tests,gt,v2}      | {}
- property graph element label  | {create_property_graph_tests,gt,e,e}     | {}
- property graph element label  | {create_property_graph_tests,gt,v1,v1}   | {}
- property graph element label  | {create_property_graph_tests,gt,v2,v2}   | {}
- property graph label          | {create_property_graph_tests,gt,e}       | {}
- property graph label          | {create_property_graph_tests,gt,v1}      | {}
- property graph label          | {create_property_graph_tests,gt,v2}      | {}
- property graph label property | {create_property_graph_tests,gt,e,e,c}   | {}
- property graph label property | {create_property_graph_tests,gt,e,e,k1}  | {}
- property graph label property | {create_property_graph_tests,gt,e,e,k2}  | {}
- property graph label property | {create_property_graph_tests,gt,v1,v1,a} | {}
- property graph label property | {create_property_graph_tests,gt,v1,v1,b} | {}
- property graph label property | {create_property_graph_tests,gt,v2,v2,m} | {}
- property graph label property | {create_property_graph_tests,gt,v2,v2,n} | {}
- property graph property       | {create_property_graph_tests,gt,a}       | {}
- property graph property       | {create_property_graph_tests,gt,b}       | {}
- property graph property       | {create_property_graph_tests,gt,c}       | {}
- property graph property       | {create_property_graph_tests,gt,k1}      | {}
- property graph property       | {create_property_graph_tests,gt,k2}      | {}
- property graph property       | {create_property_graph_tests,gt,m}       | {}
- property graph property       | {create_property_graph_tests,gt,n}       | {}
-(23 rows)
+           type            |           object_names           | object_args 
+---------------------------+----------------------------------+-------------
+ property graph definition | {create_property_graph_tests,gt} | {}
+(1 row)
 
 SELECT (pg_identify_object(classid, objid, objsubid)).*
     FROM (SELECT DISTINCT classid, objid, objsubid FROM deps_tree)
     ORDER BY 1, 2, 3, 4;
-             type              | schema | name |                                   identity                                   
--------------------------------+--------+------+------------------------------------------------------------------------------
- property graph element        |        |      | e of property graph create_property_graph_tests.gt
- property graph element        |        |      | v1 of property graph create_property_graph_tests.gt
- property graph element        |        |      | v2 of property graph create_property_graph_tests.gt
- property graph element label  |        |      | e of element e of property graph create_property_graph_tests.gt
- property graph element label  |        |      | v1 of element v1 of property graph create_property_graph_tests.gt
- property graph element label  |        |      | v2 of element v2 of property graph create_property_graph_tests.gt
- property graph label          |        |      | e of property graph create_property_graph_tests.gt
- property graph label          |        |      | v1 of property graph create_property_graph_tests.gt
- property graph label          |        |      | v2 of property graph create_property_graph_tests.gt
- property graph label property |        |      | a of label v1 of element v1 of property graph create_property_graph_tests.gt
- property graph label property |        |      | b of label v1 of element v1 of property graph create_property_graph_tests.gt
- property graph label property |        |      | c of label e of element e of property graph create_property_graph_tests.gt
- property graph label property |        |      | k1 of label e of element e of property graph create_property_graph_tests.gt
- property graph label property |        |      | k2 of label e of element e of property graph create_property_graph_tests.gt
- property graph label property |        |      | m of label v2 of element v2 of property graph create_property_graph_tests.gt
- property graph label property |        |      | n of label v2 of element v2 of property graph create_property_graph_tests.gt
- property graph property       |        |      | a of property graph create_property_graph_tests.gt
- property graph property       |        |      | b of property graph create_property_graph_tests.gt
- property graph property       |        |      | c of property graph create_property_graph_tests.gt
- property graph property       |        |      | k1 of property graph create_property_graph_tests.gt
- property graph property       |        |      | k2 of property graph create_property_graph_tests.gt
- property graph property       |        |      | m of property graph create_property_graph_tests.gt
- property graph property       |        |      | n of property graph create_property_graph_tests.gt
-(23 rows)
+           type            | schema | name |            identity            
+---------------------------+--------+------+--------------------------------
+ property graph definition |        |      | create_property_graph_tests.gt
+(1 row)
 
 \a\t
 SELECT pg_get_propgraphdef('g2'::regclass);

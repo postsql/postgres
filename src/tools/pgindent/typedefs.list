@@ -933,11 +933,7 @@ FormData_pg_opfamily
 FormData_pg_partitioned_table
 FormData_pg_policy
 FormData_pg_proc
-FormData_pg_propgraph_element
-FormData_pg_propgraph_element_label
-FormData_pg_propgraph_label
-FormData_pg_propgraph_label_property
-FormData_pg_propgraph_property
+FormData_pg_propgraph
 FormData_pg_publication
 FormData_pg_publication_namespace
 FormData_pg_publication_rel
@@ -998,11 +994,7 @@ Form_pg_opfamily
 Form_pg_partitioned_table
 Form_pg_policy
 Form_pg_proc
-Form_pg_propgraph_element
-Form_pg_propgraph_element_label
-Form_pg_propgraph_label
-Form_pg_propgraph_label_property
-Form_pg_propgraph_property
+Form_pg_propgraph
 Form_pg_publication
 Form_pg_publication_namespace
 Form_pg_publication_rel

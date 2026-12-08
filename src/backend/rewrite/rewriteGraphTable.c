@@ -18,11 +18,8 @@
 #include "access/table.h"
 #include "access/htup_details.h"
 #include "catalog/pg_operator.h"
-#include "catalog/pg_propgraph_element.h"
-#include "catalog/pg_propgraph_element_label.h"
-#include "catalog/pg_propgraph_label.h"
-#include "catalog/pg_propgraph_label_property.h"
-#include "catalog/pg_propgraph_property.h"
+#include "catalog/pg_propgraph.h"
+#include "commands/propgraphcmds.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -63,7 +60,7 @@ struct path_factor
 	int			factorpos;		/* Position of this path factor in the list of
 								 * path factors representing a given path
 								 * pattern. */
-	List	   *labeloids;		/* OIDs of all the labels referenced in
+	List	   *labelnames;		/* String names of all labels referenced in
 								 * labelexpr. */
 	/* Links to adjacent vertex path factors if this is an edge path factor. */
 	struct path_factor *src_pf;
@@ -80,27 +77,26 @@ struct path_element
 {
 	/* Path factor from which this element is derived. */
 	struct path_factor *path_factor;
-	Oid			elemoid;
-	Oid			reloid;
-	/* Source and destination vertex elements for an edge element. */
-	Oid			srcvertexid;
-	Oid			destvertexid;
+	const PropertyGraphElementDef *elem;
 	/* Source and destination conditions for an edge element. */
 	List	   *src_quals;
 	List	   *dest_quals;
 };
 
-static Node *replace_property_refs(Oid propgraphid, Node *node, const List *mappings);
-static List *build_edge_vertex_link_quals(HeapTuple edgetup, int edgerti, int refrti, Oid refid, AttrNumber catalog_key_attnum, AttrNumber catalog_ref_attnum, AttrNumber catalog_eqop_attnum);
-static List *generate_queries_for_path_pattern(RangeTblEntry *rte, List *path_pattern);
-static Query *generate_query_for_graph_path(RangeTblEntry *rte, List *graph_path);
+static Node *replace_property_refs(const PropertyGraphDef *pgdef, Node *node, const List *mappings);
+static List *build_edge_vertex_link_quals(const PropertyGraphElementDef *edge,
+										  const PropertyGraphElementDef *ref,
+										  int edgerti, int refrti,
+										  const List *key_attnums,
+										  const List *ref_attnums,
+										  const List *eqops);
+static List *generate_queries_for_path_pattern(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *path_pattern);
+static Query *generate_query_for_graph_path(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *graph_path);
 static Node *generate_setop_from_pathqueries(List *pathqueries, List **rtable, List **targetlist);
-static List *generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos);
+static List *generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos);
 static Query *generate_query_for_empty_path_pattern(RangeTblEntry *rte);
 static Query *generate_union_from_pathqueries(List **pathqueries);
-static List *get_path_elements_for_path_factor(Oid propgraphid, struct path_factor *pf);
-static bool is_property_associated_with_label(Oid labeloid, Oid propoid);
-static Node *get_element_property_expr(Oid elemoid, Oid propoid, int rtindex);
+static List *get_path_elements_for_path_factor(Oid propgraphid, const PropertyGraphDef *pgdef, struct path_factor *pf);
 
 /*
  * Convert GRAPH_TABLE clause into a subquery using relational
@@ -110,6 +106,7 @@ Query *
 rewriteGraphTable(Query *parsetree, int rt_index)
 {
 	RangeTblEntry *rte;
+	PropertyGraphDef *pgdef;
 	Query	   *graph_table_query;
 	List	   *path_pattern;
 	List	   *pathqueries = NIL;
@@ -118,8 +115,9 @@ rewriteGraphTable(Query *parsetree, int rt_index)
 
 	Assert(list_length(rte->graph_pattern->path_pattern_list) == 1);
 
+	pgdef = get_propgraph_def(rte->relid);
 	path_pattern = linitial(rte->graph_pattern->path_pattern_list);
-	pathqueries = generate_queries_for_path_pattern(rte, path_pattern);
+	pathqueries = generate_queries_for_path_pattern(rte, pgdef, path_pattern);
 	graph_table_query = generate_union_from_pathqueries(&pathqueries);
 
 	AcquireRewriteLocks(graph_table_query, true, false);
@@ -172,7 +170,7 @@ rewriteGraphTable(Query *parsetree, int rt_index)
  * the GRAPH_TABLE clause represented by given 'rte'.
  */
 static List *
-generate_queries_for_path_pattern(RangeTblEntry *rte, List *path_pattern)
+generate_queries_for_path_pattern(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *path_pattern)
 {
 	List	   *pathqueries = NIL;
 	List	   *path_elem_lists = NIL;
@@ -341,9 +339,9 @@ generate_queries_for_path_pattern(RangeTblEntry *rte, List *path_pattern)
 	 */
 	foreach_ptr(struct path_factor, pf, path_factors)
 		path_elem_lists = lappend(path_elem_lists,
-								  get_path_elements_for_path_factor(rte->relid, pf));
+								  get_path_elements_for_path_factor(rte->relid, pgdef, pf));
 
-	pathqueries = generate_queries_for_path_pattern_recurse(rte, pathqueries,
+	pathqueries = generate_queries_for_path_pattern_recurse(rte, pgdef, pathqueries,
 															NIL, path_elem_lists, 0);
 	if (!pathqueries)
 		pathqueries = list_make1(generate_query_for_empty_path_pattern(rte));
@@ -358,7 +356,7 @@ generate_queries_for_path_pattern(RangeTblEntry *rte, List *path_pattern)
  * built.
  */
 static List *
-generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos)
+generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos)
 {
 	List	   *path_elems = list_nth_node(List, path_elem_lists, elempos);
 
@@ -378,14 +376,14 @@ generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, List *pathqueries,
 		 */
 		if (list_length(path_elem_lists) == list_length(cur_path))
 		{
-			Query	   *pathquery = generate_query_for_graph_path(rte, cur_path);
+			Query	   *pathquery = generate_query_for_graph_path(rte, pgdef, cur_path);
 
 			Assert(elempos == list_length(path_elem_lists) - 1);
 			if (pathquery)
 				pathqueries = lappend(pathqueries, pathquery);
 		}
 		else
-			pathqueries = generate_queries_for_path_pattern_recurse(rte, pathqueries,
+			pathqueries = generate_queries_for_path_pattern_recurse(rte, pgdef, pathqueries,
 																	cur_path,
 																	path_elem_lists,
 																	elempos + 1);
@@ -418,7 +416,7 @@ generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, List *pathqueries,
  * More details in the prologue of generate_queries_for_path_pattern().
  */
 static Query *
-generate_query_for_graph_path(RangeTblEntry *rte, List *graph_path)
+generate_query_for_graph_path(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *graph_path)
 {
 	Query	   *path_query = makeNode(Query);
 	List	   *fromlist = NIL;
@@ -451,8 +449,8 @@ generate_query_for_graph_path(RangeTblEntry *rte, List *graph_path)
 			Assert(pf->src_pf == src_pe->path_factor &&
 				   pf->dest_pf == dest_pe->path_factor);
 
-			if (src_pe->elemoid == pe->srcvertexid &&
-				dest_pe->elemoid == pe->destvertexid)
+			if (strcmp(src_pe->elem->alias, pe->elem->src_vertex) == 0 &&
+				strcmp(dest_pe->elem->alias, pe->elem->dest_vertex) == 0)
 				edge_qual = makeBoolExpr(AND_EXPR,
 										 list_concat(copyObject(pe->src_quals),
 													 copyObject(pe->dest_quals)),
@@ -466,8 +464,8 @@ generate_query_for_graph_path(RangeTblEntry *rte, List *graph_path)
 			 * the quals corresponding to both the directions.
 			 */
 			if (pf->kind == EDGE_PATTERN_ANY &&
-				dest_pe->elemoid == pe->srcvertexid &&
-				src_pe->elemoid == pe->destvertexid)
+				strcmp(dest_pe->elem->alias, pe->elem->src_vertex) == 0 &&
+				strcmp(src_pe->elem->alias, pe->elem->dest_vertex) == 0)
 			{
 				List	   *src_quals = copyObject(pe->dest_quals);
 				List	   *dest_quals = copyObject(pe->src_quals);
@@ -509,7 +507,7 @@ generate_query_for_graph_path(RangeTblEntry *rte, List *graph_path)
 		 * unprivileged data access through a property graph. This is inline
 		 * with the views being security_invoker by default.
 		 */
-		rel = table_open(pe->reloid, AccessShareLock);
+		rel = table_open(pe->elem->relid, AccessShareLock);
 		pni = addRangeTableEntryForRelation(make_parsestate(NULL), rel, AccessShareLock,
 											NULL, true, false);
 		table_close(rel, NoLock);
@@ -532,7 +530,7 @@ generate_query_for_graph_path(RangeTblEntry *rte, List *graph_path)
 		{
 			Node	   *tr;
 
-			tr = replace_property_refs(rte->relid, pf->whereClause, list_make1(pe));
+			tr = replace_property_refs(pgdef, pf->whereClause, list_make1(pe));
 
 			qual_exprs = lappend(qual_exprs, tr);
 		}
@@ -540,7 +538,7 @@ generate_query_for_graph_path(RangeTblEntry *rte, List *graph_path)
 
 	if (rte->graph_pattern->whereClause)
 	{
-		Node	   *path_quals = replace_property_refs(rte->relid,
+		Node	   *path_quals = replace_property_refs(pgdef,
 													   (Node *) rte->graph_pattern->whereClause,
 													   graph_path);
 
@@ -552,7 +550,7 @@ generate_query_for_graph_path(RangeTblEntry *rte, List *graph_path)
 
 	/* Construct query targetlist from COLUMNS specification of GRAPH_TABLE. */
 	path_query->targetList = castNode(List,
-									  replace_property_refs(rte->relid,
+									  replace_property_refs(pgdef,
 															(Node *) rte->graph_table_columns,
 															graph_path));
 
@@ -758,254 +756,151 @@ generate_setop_from_pathqueries(List *pathqueries, List **rtable, List **targetl
 }
 
 /*
- * Construct a path_element object for the graph element given by `elemoid`
+ * Construct a path_element object for the graph element `elem`
  * satisfied by the path factor `pf`.
  *
  * If the type of graph element does not fit the element pattern kind, the
  * function returns NULL.
  */
 static struct path_element *
-create_pe_for_element(struct path_factor *pf, Oid elemoid)
+create_pe_for_element(const PropertyGraphDef *pgdef,
+					  struct path_factor *pf,
+					  const PropertyGraphElementDef *elem)
 {
-	HeapTuple	eletup = SearchSysCache1(PROPGRAPHELOID, ObjectIdGetDatum(elemoid));
-	Form_pg_propgraph_element pgeform;
 	struct path_element *pe;
 
-	if (!eletup)
-		elog(ERROR, "cache lookup failed for property graph element %u", elemoid);
-	pgeform = ((Form_pg_propgraph_element) GETSTRUCT(eletup));
-
-	if ((pgeform->pgekind == PGEKIND_VERTEX && pf->kind != VERTEX_PATTERN) ||
-		(pgeform->pgekind == PGEKIND_EDGE && !IS_EDGE_PATTERN(pf->kind)))
-	{
-		ReleaseSysCache(eletup);
+	if ((elem->kind == PGEKIND_VERTEX && pf->kind != VERTEX_PATTERN) ||
+		(elem->kind == PGEKIND_EDGE && !IS_EDGE_PATTERN(pf->kind)))
 		return NULL;
-	}
 
 	pe = palloc0_object(struct path_element);
 	pe->path_factor = pf;
-	pe->elemoid = elemoid;
-	pe->reloid = pgeform->pgerelid;
+	pe->elem = elem;
 
-	/*
-	 * When a path is converted into a query
-	 * (generate_query_for_graph_path()), a RangeTblEntry will be created for
-	 * every element in the path.  Fixing rtindexes of RangeTblEntrys here
-	 * makes it possible to craft elements' qual expressions only once while
-	 * we have access to the catalog entry. Otherwise they need to be crafted
-	 * as many times as the number of paths a given element appears in,
-	 * fetching catalog entry again each time.  Hence we simply assume
-	 * RangeTblEntrys will be created in the same order in which the
-	 * corresponding path factors appear in the list of path factors
-	 * representing a path pattern. That way their rtindexes will be same as
-	 * path_factor::factorpos + 1.
-	 */
 	if (IS_EDGE_PATTERN(pf->kind))
 	{
-		pe->srcvertexid = pgeform->pgesrcvertexid;
-		pe->destvertexid = pgeform->pgedestvertexid;
+		PropertyGraphElementDef *src_elem = propgraph_find_element(pgdef, elem->src_vertex);
+		PropertyGraphElementDef *dest_elem = propgraph_find_element(pgdef, elem->dest_vertex);
+
 		Assert(pf->src_pf && pf->dest_pf);
+		Assert(src_elem && dest_elem);
 
-		pe->src_quals = build_edge_vertex_link_quals(eletup, pf->factorpos + 1, pf->src_pf->factorpos + 1,
-													 pe->srcvertexid,
-													 Anum_pg_propgraph_element_pgesrckey,
-													 Anum_pg_propgraph_element_pgesrcref,
-													 Anum_pg_propgraph_element_pgesrceqop);
-		pe->dest_quals = build_edge_vertex_link_quals(eletup, pf->factorpos + 1, pf->dest_pf->factorpos + 1,
-													  pe->destvertexid,
-													  Anum_pg_propgraph_element_pgedestkey,
-													  Anum_pg_propgraph_element_pgedestref,
-													  Anum_pg_propgraph_element_pgedesteqop);
+		pe->src_quals = build_edge_vertex_link_quals(elem, src_elem,
+													 pf->factorpos + 1,
+													 pf->src_pf->factorpos + 1,
+													 elem->src_key_attnums,
+													 elem->src_ref_attnums,
+													 elem->src_eqops);
+		pe->dest_quals = build_edge_vertex_link_quals(elem, dest_elem,
+													  pf->factorpos + 1,
+													  pf->dest_pf->factorpos + 1,
+													  elem->dest_key_attnums,
+													  elem->dest_ref_attnums,
+													  elem->dest_eqops);
 	}
-
-	ReleaseSysCache(eletup);
 
 	return pe;
 }
 
 /*
- * Returns the list of OIDs of graph labels which the given label expression
+ * Returns the list of label names (String *) which the given label expression
  * resolves to in the given property graph.
  */
 static List *
-get_labels_for_expr(Oid propgraphid, Node *labelexpr)
+get_labels_for_expr(const PropertyGraphDef *pgdef, Node *labelexpr)
 {
-	List	   *label_oids;
+	List	   *label_names = NIL;
 
 	if (!labelexpr)
 	{
-		Relation	rel;
-		SysScanDesc scan;
-		ScanKeyData key[1];
-		HeapTuple	tup;
-
 		/*
-		 * According to section 9.2 "Contextual inference of a set of labels"
-		 * subclause 2.a.ii of SQL/PGQ standard, element pattern which does
-		 * not have a label expression is considered to have label expression
-		 * equivalent to '%|!%' which is set of all labels.
+		 * Element pattern without a label expression matches all labels
+		 * (SQL/PGQ section 9.2).
 		 */
-		label_oids = NIL;
-		rel = table_open(PropgraphLabelRelationId, AccessShareLock);
-		ScanKeyInit(&key[0],
-					Anum_pg_propgraph_label_pglpgid,
-					BTEqualStrategyNumber,
-					F_OIDEQ, ObjectIdGetDatum(propgraphid));
-		scan = systable_beginscan(rel, PropgraphLabelGraphNameIndexId,
-								  true, NULL, 1, key);
-		while (HeapTupleIsValid(tup = systable_getnext(scan)))
+		foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
 		{
-			Form_pg_propgraph_label label = (Form_pg_propgraph_label) GETSTRUCT(tup);
+			foreach_node(PropertyGraphLabelDef, lbl, elem->labels)
+			{
+				String	   *lname = makeString(lbl->labelname);
 
-			label_oids = lappend_oid(label_oids, label->oid);
+				if (!list_member(label_names, lname))
+					label_names = lappend(label_names, lname);
+			}
 		}
-		systable_endscan(scan);
-		table_close(rel, AccessShareLock);
 	}
 	else if (IsA(labelexpr, GraphLabelRef))
 	{
 		GraphLabelRef *glr = castNode(GraphLabelRef, labelexpr);
 
-		label_oids = list_make1_oid(glr->labelid);
+		label_names = list_make1(makeString(glr->labelname));
 	}
 	else if (IsA(labelexpr, BoolExpr))
 	{
 		BoolExpr   *be = castNode(BoolExpr, labelexpr);
-		List	   *label_exprs = be->args;
 
-		label_oids = NIL;
-		foreach_node(GraphLabelRef, glr, label_exprs)
-			label_oids = lappend_oid(label_oids, glr->labelid);
+		foreach_node(GraphLabelRef, glr, be->args)
+			label_names = lappend(label_names, makeString(glr->labelname));
 	}
 	else
-	{
-		/*
-		 * should not reach here since gram.y will not generate a label
-		 * expression with other node types.
-		 */
 		elog(ERROR, "unsupported label expression node: %d", (int) nodeTag(labelexpr));
-	}
 
-	return label_oids;
+	return label_names;
 }
 
-/*
- * Return a list of all the graph elements that satisfy the graph element pattern
- * represented by the given path_factor `pf`.
- *
- * First we find all the graph labels that satisfy the label expression in path
- * factor. Each label is associated with one or more graph elements.  A union of
- * all such elements satisfies the element pattern. We create one path_element
- * object representing every element whose graph element kind qualifies the
- * element pattern kind. A list of all such path_element objects is returned.
- *
- * Note that we need to report an error for an explicitly specified label which
- * is not associated with any graph element of the required kind. So we have to
- * treat each label separately. Without that requirement we could have collected
- * all the unique elements first and then created path_element objects for them
- * to simplify the code.
- */
 static List *
-get_path_elements_for_path_factor(Oid propgraphid, struct path_factor *pf)
+get_path_elements_for_path_factor(Oid propgraphid,
+								  const PropertyGraphDef *pgdef,
+								  struct path_factor *pf)
 {
-	List	   *label_oids = get_labels_for_expr(propgraphid, pf->labelexpr);
-	List	   *elem_oids_seen = NIL;
-	List	   *pf_elem_oids = NIL;
+	List	   *label_names = get_labels_for_expr(pgdef, pf->labelexpr);
+	List	   *elems_seen = NIL;
+	List	   *pf_elems = NIL;
 	List	   *path_elements = NIL;
 	List	   *unresolved_labels = NIL;
-	Relation	rel;
-	SysScanDesc scan;
-	ScanKeyData key[1];
-	HeapTuple	tup;
 
-	/*
-	 * A property graph element can be either a vertex or an edge. Other types
-	 * of path factors like nested path pattern need to be handled separately
-	 * when supported.
-	 */
 	Assert(pf->kind == VERTEX_PATTERN || IS_EDGE_PATTERN(pf->kind));
 
-	rel = table_open(PropgraphElementLabelRelationId, AccessShareLock);
-	foreach_oid(labeloid, label_oids)
+	foreach_node(String, lname_node, label_names)
 	{
+		const char *labelname = strVal(lname_node);
 		bool		found = false;
 
-		ScanKeyInit(&key[0],
-					Anum_pg_propgraph_element_label_pgellabelid,
-					BTEqualStrategyNumber,
-					F_OIDEQ, ObjectIdGetDatum(labeloid));
-		scan = systable_beginscan(rel, PropgraphElementLabelLabelIndexId, true,
-								  NULL, 1, key);
-		while (HeapTupleIsValid(tup = systable_getnext(scan)))
+		foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
 		{
-			Form_pg_propgraph_element_label label_elem = (Form_pg_propgraph_element_label) GETSTRUCT(tup);
-			Oid			elem_oid = label_elem->pgelelid;
+			if (propgraph_elem_find_label(elem, labelname) == NULL)
+				continue;
 
-			if (!list_member_oid(elem_oids_seen, elem_oid))
+			if (!list_member_ptr(elems_seen, elem))
 			{
-				/*
-				 * Create path_element object if the new element qualifies the
-				 * element pattern kind.
-				 */
-				struct path_element *pe = create_pe_for_element(pf, elem_oid);
+				struct path_element *pe = create_pe_for_element(pgdef, pf, elem);
 
 				if (pe)
 				{
 					path_elements = lappend(path_elements, pe);
-
-					/* Remember qualified elements. */
-					pf_elem_oids = lappend_oid(pf_elem_oids, elem_oid);
+					pf_elems = lappend(pf_elems, elem);
 					found = true;
 				}
-
-				/*
-				 * Remember qualified and unqualified elements processed so
-				 * far to avoid processing already processed elements again.
-				 */
-				elem_oids_seen = lappend_oid(elem_oids_seen, label_elem->pgelelid);
+				elems_seen = lappend(elems_seen, elem);
 			}
-			else if (list_member_oid(pf_elem_oids, elem_oid))
-			{
-				/*
-				 * The graph element is known to qualify the given element
-				 * pattern. Flag that the current label has at least one
-				 * qualified element associated with it.
-				 */
+			else if (list_member_ptr(pf_elems, elem))
 				found = true;
-			}
 		}
 
 		if (!found)
 		{
-			/*
-			 * We did not find any qualified element associated with this
-			 * label. The label or its properties can not be associated with
-			 * the given element pattern. Throw an error if the label was
-			 * explicitly specified in the element pattern. Otherwise remember
-			 * it for later use.
-			 */
 			if (!pf->labelexpr)
-				unresolved_labels = lappend_oid(unresolved_labels, labeloid);
+				unresolved_labels = lappend(unresolved_labels, lname_node);
 			else
 				ereport(ERROR,
 						(errcode(ERRCODE_UNDEFINED_OBJECT),
 						 errmsg("no property graph element of type \"%s\" has label \"%s\" associated with it in property graph \"%s\"",
 								pf->kind == VERTEX_PATTERN ? "vertex" : "edge",
-								get_propgraph_label_name(labeloid),
+								labelname,
 								get_rel_name(propgraphid))));
 		}
-
-		systable_endscan(scan);
 	}
-	table_close(rel, AccessShareLock);
 
-	/*
-	 * Remove the labels which were not explicitly mentioned in the label
-	 * expression but do not have any qualified elements associated with them.
-	 * Properties associated with such labels may not be referenced. See
-	 * replace_property_refs_mutator() for more details.
-	 */
-	pf->labeloids = list_difference_oid(label_oids, unresolved_labels);
+	pf->labelnames = list_difference(label_names, unresolved_labels);
 
 	return path_elements;
 }
@@ -1016,7 +911,7 @@ get_path_elements_for_path_factor(Oid propgraphid, struct path_factor *pf)
 
 struct replace_property_refs_context
 {
-	Oid			propgraphid;
+	const PropertyGraphDef *pgdef;
 	const List *mappings;
 };
 
@@ -1030,13 +925,7 @@ replace_property_refs_mutator(Node *node, struct replace_property_refs_context *
 		Var		   *var = (Var *) node;
 		Var		   *newvar = copyObject(var);
 
-		/*
-		 * If it's already a Var, then it was a lateral reference.  Since we
-		 * are in a subquery after the rewrite, we have to increase the level
-		 * by one.
-		 */
 		newvar->varlevelsup++;
-
 		return (Node *) newvar;
 	}
 	else if (IsA(node, GraphPropertyRef))
@@ -1056,66 +945,35 @@ replace_property_refs_mutator(Node *node, struct replace_property_refs_context *
 			}
 		}
 
-		/*
-		 * transformGraphTablePropertyRef() would not create a
-		 * GraphPropertyRef for a variable which is not present in the graph
-		 * path pattern.
-		 */
 		Assert(found_mapping);
-
 		mapping_factor = found_mapping->path_factor;
 
-		/*
-		 * Find property definition for given element through any of the
-		 * associated labels qualifying the given element pattern.
-		 */
-		foreach_oid(labeloid, mapping_factor->labeloids)
+		foreach_node(String, lname_node, mapping_factor->labelnames)
 		{
-			Oid			elem_labelid = GetSysCacheOid2(PROPGRAPHELEMENTLABELELEMENTLABEL,
-													   Anum_pg_propgraph_element_label_oid,
-													   ObjectIdGetDatum(found_mapping->elemoid),
-													   ObjectIdGetDatum(labeloid));
+			const char *labelname = strVal(lname_node);
+			PropertyGraphLabelDef *lbl = propgraph_elem_find_label(found_mapping->elem, labelname);
 
-			if (OidIsValid(elem_labelid))
+			if (lbl != NULL)
 			{
-				HeapTuple	tup = SearchSysCache2(PROPGRAPHLABELPROP, ObjectIdGetDatum(elem_labelid),
-												  ObjectIdGetDatum(gpr->propid));
+				PropertyGraphPropertyDef *prop = propgraph_label_find_property(lbl, gpr->propname);
 
-				if (!tup)
+				if (prop != NULL)
 				{
-					/*
-					 * The label is associated with the given element but it
-					 * is not associated with the required property. Check
-					 * next label.
-					 */
-					continue;
+					n = copyObject(prop->expr);
+					ChangeVarNodes(n, 1, mapping_factor->factorpos + 1, 0);
 				}
-
-				n = stringToNode(TextDatumGetCString(SysCacheGetAttrNotNull(PROPGRAPHLABELPROP,
-																			tup, Anum_pg_propgraph_label_property_plpexpr)));
-				ChangeVarNodes(n, 1, mapping_factor->factorpos + 1, 0);
-
-				ReleaseSysCache(tup);
 			}
 			else
-			{
-				/*
-				 * Label is not associated with the element but it may be
-				 * associated with the property through some other element.
-				 * Save it for later use.
-				 */
-				unrelated_labels = lappend_oid(unrelated_labels, labeloid);
-			}
+				unrelated_labels = lappend(unrelated_labels, lname_node);
 		}
 
-		/* See if we can resolve the property in some other way. */
 		if (!n)
 		{
 			bool		prop_associated = false;
 
-			foreach_oid(loid, unrelated_labels)
+			foreach_node(String, lname_node, unrelated_labels)
 			{
-				if (is_property_associated_with_label(loid, gpr->propid))
+				if (propgraph_label_has_property(context->pgdef, strVal(lname_node), gpr->propname))
 				{
 					prop_associated = true;
 					break;
@@ -1124,28 +982,23 @@ replace_property_refs_mutator(Node *node, struct replace_property_refs_context *
 
 			if (prop_associated)
 			{
-				/*
-				 * The property is associated with at least one of the labels
-				 * that satisfy given element pattern. If it's associated with
-				 * the given element (through some other label), use
-				 * corresponding value expression. Otherwise NULL. Ref.
-				 * SQL/PGQ standard section 6.5 Property Reference, General
-				 * Rule 2.b.
-				 */
-				n = get_element_property_expr(found_mapping->elemoid, gpr->propid,
-											  mapping_factor->factorpos + 1);
+				Node	   *expr = propgraph_elem_find_property_expr(found_mapping->elem, gpr->propname);
 
-				if (!n)
+				if (expr != NULL)
+				{
+					n = copyObject(expr);
+					ChangeVarNodes(n, 1, mapping_factor->factorpos + 1, 0);
+				}
+				else
 					n = (Node *) makeNullConst(gpr->typeId, gpr->typmod, gpr->collation);
 			}
-
 		}
 
 		if (!n)
 			ereport(ERROR,
 					errcode(ERRCODE_UNDEFINED_OBJECT),
 					errmsg("property \"%s\" for element variable \"%s\" not found",
-						   get_propgraph_property_name(gpr->propid), mapping_factor->variable));
+						   gpr->propname, mapping_factor->variable));
 
 		return n;
 	}
@@ -1154,12 +1007,12 @@ replace_property_refs_mutator(Node *node, struct replace_property_refs_context *
 }
 
 static Node *
-replace_property_refs(Oid propgraphid, Node *node, const List *mappings)
+replace_property_refs(const PropertyGraphDef *pgdef, Node *node, const List *mappings)
 {
 	struct replace_property_refs_context context;
 
 	context.mappings = mappings;
-	context.propgraphid = propgraphid;
+	context.pgdef = pgdef;
 
 	return replace_property_refs_mutator(node, &context);
 }
@@ -1168,41 +1021,27 @@ replace_property_refs(Oid propgraphid, Node *node, const List *mappings)
  * Build join qualification expressions between edge and vertex tables.
  */
 static List *
-build_edge_vertex_link_quals(HeapTuple edgetup, int edgerti, int refrti, Oid refid, AttrNumber catalog_key_attnum, AttrNumber catalog_ref_attnum, AttrNumber catalog_eqop_attnum)
+build_edge_vertex_link_quals(const PropertyGraphElementDef *edge,
+							 const PropertyGraphElementDef *ref,
+							 int edgerti, int refrti,
+							 const List *key_attnums,
+							 const List *ref_attnums,
+							 const List *eqops)
 {
 	List	   *quals = NIL;
-	Form_pg_propgraph_element pgeform;
-	Datum		datum;
-	Datum	   *d1,
-			   *d2,
-			   *d3;
-	int			n1,
-				n2,
-				n3;
 	ParseState *pstate = make_parsestate(NULL);
-	Oid			refrelid = GetSysCacheOid1(PROPGRAPHELOID, Anum_pg_propgraph_element_pgerelid, ObjectIdGetDatum(refid));
+	ListCell   *lc1,
+			   *lc2,
+			   *lc3;
 
-	pgeform = (Form_pg_propgraph_element) GETSTRUCT(edgetup);
+	Assert(list_length(key_attnums) == list_length(ref_attnums));
+	Assert(list_length(key_attnums) == list_length(eqops));
 
-	datum = SysCacheGetAttrNotNull(PROPGRAPHELOID, edgetup, catalog_key_attnum);
-	deconstruct_array_builtin(DatumGetArrayTypeP(datum), INT2OID, &d1, NULL, &n1);
-
-	datum = SysCacheGetAttrNotNull(PROPGRAPHELOID, edgetup, catalog_ref_attnum);
-	deconstruct_array_builtin(DatumGetArrayTypeP(datum), INT2OID, &d2, NULL, &n2);
-
-	datum = SysCacheGetAttrNotNull(PROPGRAPHELOID, edgetup, catalog_eqop_attnum);
-	deconstruct_array_builtin(DatumGetArrayTypeP(datum), OIDOID, &d3, NULL, &n3);
-
-	if (n1 != n2)
-		elog(ERROR, "array size key (%d) vs ref (%d) mismatch for element ID %u", catalog_key_attnum, catalog_ref_attnum, pgeform->oid);
-	if (n1 != n3)
-		elog(ERROR, "array size key (%d) vs operator (%d) mismatch for element ID %u", catalog_key_attnum, catalog_eqop_attnum, pgeform->oid);
-
-	for (int i = 0; i < n1; i++)
+	forthree(lc1, key_attnums, lc2, ref_attnums, lc3, eqops)
 	{
-		AttrNumber	keyattn = DatumGetInt16(d1[i]);
-		AttrNumber	refattn = DatumGetInt16(d2[i]);
-		Oid			eqop = DatumGetObjectId(d3[i]);
+		AttrNumber	keyattn = lfirst_int(lc1);
+		AttrNumber	refattn = lfirst_int(lc2);
+		Oid			eqop = lfirst_oid(lc3);
 		Var		   *keyvar;
 		Var		   *refvar;
 		Oid			atttypid;
@@ -1215,27 +1054,20 @@ build_edge_vertex_link_quals(HeapTuple edgetup, int edgerti, int refrti, Oid ref
 		Oid			declared_arg_types[2];
 		OpExpr	   *linkqual;
 
-		get_atttypetypmodcoll(pgeform->pgerelid, keyattn, &atttypid, &atttypmod, &attcoll);
+		get_atttypetypmodcoll(edge->relid, keyattn, &atttypid, &atttypmod, &attcoll);
 		keyvar = makeVar(edgerti, keyattn, atttypid, atttypmod, attcoll, 0);
-		get_atttypetypmodcoll(refrelid, refattn, &atttypid, &atttypmod, &attcoll);
+		get_atttypetypmodcoll(ref->relid, refattn, &atttypid, &atttypmod, &attcoll);
 		refvar = makeVar(refrti, refattn, atttypid, atttypmod, attcoll, 0);
 
 		tup = SearchSysCache1(OPEROID, ObjectIdGetDatum(eqop));
 		if (!HeapTupleIsValid(tup))
 			elog(ERROR, "cache lookup failed for operator %u", eqop);
 		opform = (Form_pg_operator) GETSTRUCT(tup);
-		/* An equality operator is a binary operator returning boolean result. */
 		Assert(opform->oprkind == 'b'
 			   && RegProcedureIsValid(opform->oprcode)
 			   && opform->oprresult == BOOLOID
 			   && !get_func_retset(opform->oprcode));
 
-		/*
-		 * Prepare operands and cast them to the types required by the
-		 * equality operator. Similar to PK/FK quals, referenced vertex key is
-		 * used as left operand and referencing edge key is used as right
-		 * operand.
-		 */
 		args = list_make2(refvar, keyvar);
 		actual_arg_types[0] = exprType((Node *) refvar);
 		actual_arg_types[1] = exprType((Node *) keyvar);
@@ -1248,7 +1080,6 @@ build_edge_vertex_link_quals(HeapTuple edgetup, int edgerti, int refrti, Oid ref
 		linkqual->opfuncid = opform->oprcode;
 		linkqual->opresulttype = opform->oprresult;
 		linkqual->opretset = false;
-		/* opcollid and inputcollid will be set by parse_collate.c */
 		linkqual->args = args;
 		linkqual->location = -1;
 
@@ -1257,87 +1088,7 @@ build_edge_vertex_link_quals(HeapTuple edgetup, int edgerti, int refrti, Oid ref
 	}
 
 	assign_expr_collations(pstate, (Node *) quals);
+	free_parsestate(pstate);
 
 	return quals;
-}
-
-/*
- * Check if the given property is associated with the given label.
- *
- * A label projects the same set of properties through every element it is
- * associated with. Find any of the elements and return true if that element is
- * associated with the given property. False otherwise.
- */
-static bool
-is_property_associated_with_label(Oid labeloid, Oid propoid)
-{
-	Relation	rel;
-	SysScanDesc scan;
-	ScanKeyData key[1];
-	HeapTuple	tup;
-	bool		associated = false;
-
-	rel = table_open(PropgraphElementLabelRelationId, RowShareLock);
-	ScanKeyInit(&key[0],
-				Anum_pg_propgraph_element_label_pgellabelid,
-				BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(labeloid));
-	scan = systable_beginscan(rel, PropgraphElementLabelLabelIndexId,
-							  true, NULL, 1, key);
-
-	if (HeapTupleIsValid(tup = systable_getnext(scan)))
-	{
-		Form_pg_propgraph_element_label ele_label = (Form_pg_propgraph_element_label) GETSTRUCT(tup);
-
-		associated = SearchSysCacheExists2(PROPGRAPHLABELPROP,
-										   ObjectIdGetDatum(ele_label->oid), ObjectIdGetDatum(propoid));
-	}
-	systable_endscan(scan);
-	table_close(rel, RowShareLock);
-
-	return associated;
-}
-
-/*
- * If given element has the given property associated with it, through any of
- * the associated labels, return value expression of the property. Otherwise
- * NULL.
- */
-static Node *
-get_element_property_expr(Oid elemoid, Oid propoid, int rtindex)
-{
-	Relation	rel;
-	SysScanDesc scan;
-	ScanKeyData key[1];
-	HeapTuple	labeltup;
-	Node	   *n = NULL;
-
-	rel = table_open(PropgraphElementLabelRelationId, RowShareLock);
-	ScanKeyInit(&key[0],
-				Anum_pg_propgraph_element_label_pgelelid,
-				BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(elemoid));
-	scan = systable_beginscan(rel, PropgraphElementLabelElementLabelIndexId,
-							  true, NULL, 1, key);
-
-	while (HeapTupleIsValid(labeltup = systable_getnext(scan)))
-	{
-		Form_pg_propgraph_element_label ele_label = (Form_pg_propgraph_element_label) GETSTRUCT(labeltup);
-
-		HeapTuple	proptup = SearchSysCache2(PROPGRAPHLABELPROP,
-											  ObjectIdGetDatum(ele_label->oid), ObjectIdGetDatum(propoid));
-
-		if (!proptup)
-			continue;
-		n = stringToNode(TextDatumGetCString(SysCacheGetAttrNotNull(PROPGRAPHLABELPROP,
-																	proptup, Anum_pg_propgraph_label_property_plpexpr)));
-		ChangeVarNodes(n, 1, rtindex, 0);
-
-		ReleaseSysCache(proptup);
-		break;
-	}
-	systable_endscan(scan);
-	table_close(rel, RowShareLock);
-
-	return n;
 }

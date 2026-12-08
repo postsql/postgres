@@ -3046,31 +3046,33 @@ CREATE VIEW pg_edge_table_components AS
     SELECT CAST(current_database() AS sql_identifier) AS property_graph_catalog,
            CAST(npg.nspname AS sql_identifier) AS property_graph_schema,
            CAST(pg.relname AS sql_identifier) AS property_graph_name,
-           CAST(eg.pgealias AS sql_identifier) AS edge_table_alias,
-           CAST(v.pgealias AS sql_identifier) AS vertex_table_alias,
-           CAST(CASE eg.end WHEN 'src' THEN 'SOURCE' WHEN 'dest' THEN 'DESTINATION' END AS character_data) AS edge_end,
+           CAST(eg.alias AS sql_identifier) AS edge_table_alias,
+           CAST(v.alias AS sql_identifier) AS vertex_table_alias,
+           CAST(CASE eg.edge_end WHEN 'src' THEN 'SOURCE' WHEN 'dest' THEN 'DESTINATION' END AS character_data) AS edge_end,
            CAST(ae.attname AS sql_identifier) AS edge_table_column_name,
            CAST(av.attname AS sql_identifier) AS vertex_table_column_name,
            CAST((eg.egkey).n AS cardinal_number) AS ordinal_position
     FROM pg_namespace npg
-         JOIN
-         (SELECT * FROM pg_class WHERE relkind = 'g') AS pg
+         JOIN (SELECT * FROM pg_class WHERE relkind = 'g') AS pg
            ON npg.oid = pg.relnamespace
-         JOIN
-         (SELECT pgepgid, pgealias, pgerelid, 'src' AS end, pgesrcvertexid AS vertexid, _pg_expandarray(pgesrckey) AS egkey, _pg_expandarray(pgesrcref) AS egref FROM pg_propgraph_element WHERE pgekind = 'e'
+         JOIN LATERAL
+         (SELECT e.alias, e.relid, 'src' AS edge_end, e.src_vertex AS vertex_alias,
+                 _pg_expandarray(e.src_key_attnums) AS egkey,
+                 _pg_expandarray(e.src_ref_attnums) AS egref
+          FROM pg_get_propgraph_elements(pg.oid) e WHERE e.kind = 'e'
           UNION ALL
-          SELECT pgepgid, pgealias, pgerelid, 'dest' AS end, pgedestvertexid AS vertexid, _pg_expandarray(pgedestkey) AS egkey, _pg_expandarray(pgedestref) AS egref FROM pg_propgraph_element WHERE pgekind = 'e'
-         ) AS eg
-           ON pg.oid = eg.pgepgid
-         JOIN
-         (SELECT * FROM pg_propgraph_element WHERE pgekind = 'v') AS v
-           ON eg.vertexid = v.oid
-         JOIN
-         (SELECT * FROM pg_attribute WHERE NOT attisdropped) AS ae
-           ON eg.pgerelid = ae.attrelid AND (eg.egkey).x = ae.attnum
-         JOIN
-         (SELECT * FROM pg_attribute WHERE NOT attisdropped) AS av
-           ON v.pgerelid = av.attrelid AND (eg.egref).x = av.attnum
+          SELECT e.alias, e.relid, 'dest' AS edge_end, e.dest_vertex AS vertex_alias,
+                 _pg_expandarray(e.dest_key_attnums) AS egkey,
+                 _pg_expandarray(e.dest_ref_attnums) AS egref
+          FROM pg_get_propgraph_elements(pg.oid) e WHERE e.kind = 'e'
+         ) AS eg ON true
+         JOIN LATERAL
+         (SELECT * FROM pg_get_propgraph_elements(pg.oid) WHERE kind = 'v') AS v
+           ON eg.vertex_alias = v.alias
+         JOIN (SELECT * FROM pg_attribute WHERE NOT attisdropped) AS ae
+           ON eg.relid = ae.attrelid AND (eg.egkey).x = ae.attnum
+         JOIN (SELECT * FROM pg_attribute WHERE NOT attisdropped) AS av
+           ON v.relid = av.attrelid AND (eg.egref).x = av.attnum
     WHERE NOT pg_is_other_temp_schema(npg.oid)
           AND (pg_has_role(pg.relowner, 'USAGE')
                OR has_table_privilege(pg.oid, 'SELECT'));
@@ -3095,19 +3097,17 @@ CREATE VIEW pg_element_table_key_columns AS
     SELECT CAST(current_database() AS sql_identifier) AS property_graph_catalog,
            CAST(npg.nspname AS sql_identifier) AS property_graph_schema,
            CAST(pg.relname AS sql_identifier) AS property_graph_name,
-           CAST(pgealias AS sql_identifier) AS element_table_alias,
+           CAST(el.alias AS sql_identifier) AS element_table_alias,
            CAST(a.attname AS sql_identifier) AS column_name,
            CAST((el.ekey).n AS cardinal_number) AS ordinal_position
     FROM pg_namespace npg
-         JOIN
-         (SELECT * FROM pg_class WHERE relkind = 'g') AS pg
+         JOIN (SELECT * FROM pg_class WHERE relkind = 'g') AS pg
            ON npg.oid = pg.relnamespace
-         JOIN
-         (SELECT pgepgid, pgealias, pgerelid, _pg_expandarray(pgekey) AS ekey FROM pg_propgraph_element) AS el
-           ON pg.oid = el.pgepgid
-         JOIN
-         (SELECT * FROM pg_attribute WHERE NOT attisdropped) AS a
-           ON el.pgerelid = a.attrelid AND (el.ekey).x = a.attnum
+         JOIN LATERAL
+         (SELECT alias, relid, _pg_expandarray(key_attnums) AS ekey
+          FROM pg_get_propgraph_elements(pg.oid)) AS el ON true
+         JOIN (SELECT * FROM pg_attribute WHERE NOT attisdropped) AS a
+           ON el.relid = a.attrelid AND (el.ekey).x = a.attnum
     WHERE NOT pg_is_other_temp_schema(npg.oid)
           AND (pg_has_role(pg.relowner, 'USAGE')
                OR has_table_privilege(pg.oid, 'SELECT'));
@@ -3124,14 +3124,12 @@ CREATE VIEW pg_element_table_labels AS
     SELECT CAST(current_database() AS sql_identifier) AS property_graph_catalog,
            CAST(npg.nspname AS sql_identifier) AS property_graph_schema,
            CAST(pg.relname AS sql_identifier) AS property_graph_name,
-           CAST(e.pgealias AS sql_identifier) AS element_table_alias,
-           CAST(l.pgllabel AS sql_identifier) AS label_name
-    FROM pg_namespace npg, pg_class pg, pg_propgraph_element e, pg_propgraph_element_label el, pg_propgraph_label l
-    WHERE pg.relnamespace = npg.oid
-          AND e.pgepgid = pg.oid
-          AND el.pgelelid = e.oid
-          AND el.pgellabelid = l.oid
-          AND pg.relkind = 'g'
+           CAST(l.element_alias AS sql_identifier) AS element_table_alias,
+           CAST(l.label_name AS sql_identifier) AS label_name
+    FROM pg_namespace npg
+         JOIN pg_class pg ON pg.relnamespace = npg.oid
+         JOIN LATERAL pg_get_propgraph_labels(pg.oid) l ON true
+    WHERE pg.relkind = 'g'
           AND (NOT pg_is_other_temp_schema(npg.oid))
           AND (pg_has_role(pg.relowner, 'USAGE')
                OR has_table_privilege(pg.oid, 'SELECT'));
@@ -3149,16 +3147,13 @@ CREATE VIEW pg_element_table_properties AS
            CAST(current_database() AS sql_identifier) AS property_graph_catalog,
            CAST(npg.nspname AS sql_identifier) AS property_graph_schema,
            CAST(pg.relname AS sql_identifier) AS property_graph_name,
-           CAST(e.pgealias AS sql_identifier) AS element_table_alias,
-           CAST(pr.pgpname AS sql_identifier) AS property_name,
-           CAST(pg_get_expr(plp.plpexpr, e.pgerelid) AS character_data) AS property_expression
-    FROM pg_namespace npg, pg_class pg, pg_propgraph_element e, pg_propgraph_element_label el, pg_propgraph_label_property plp, pg_propgraph_property pr
-    WHERE pg.relnamespace = npg.oid
-          AND e.pgepgid = pg.oid
-          AND el.pgelelid = e.oid
-          AND plp.plpellabelid = el.oid
-          AND pr.oid = plp.plppropid
-          AND pg.relkind = 'g'
+           CAST(pr.element_alias AS sql_identifier) AS element_table_alias,
+           CAST(pr.prop_name AS sql_identifier) AS property_name,
+           CAST(pr.prop_expr AS character_data) AS property_expression
+    FROM pg_namespace npg
+         JOIN pg_class pg ON pg.relnamespace = npg.oid
+         JOIN LATERAL pg_get_propgraph_properties(pg.oid) pr ON true
+    WHERE pg.relkind = 'g'
           AND (NOT pg_is_other_temp_schema(npg.oid))
           AND (pg_has_role(pg.relowner, 'USAGE')
                OR has_table_privilege(pg.oid, 'SELECT'));
@@ -3175,18 +3170,18 @@ CREATE VIEW pg_element_tables AS
     SELECT CAST(current_database() AS sql_identifier) AS property_graph_catalog,
            CAST(npg.nspname AS sql_identifier) AS property_graph_schema,
            CAST(pg.relname AS sql_identifier) AS property_graph_name,
-           CAST(e.pgealias AS sql_identifier) AS element_table_alias,
-           CAST(CASE e.pgekind WHEN 'e' THEN 'EDGE' WHEN 'v' THEN 'VERTEX' END AS character_data) AS element_table_kind,
+           CAST(e.alias AS sql_identifier) AS element_table_alias,
+           CAST(CASE e.kind WHEN 'e' THEN 'EDGE' WHEN 'v' THEN 'VERTEX' END AS character_data) AS element_table_kind,
            CAST(current_database() AS sql_identifier) AS table_catalog,
            CAST(nt.nspname AS sql_identifier) AS table_schema,
            CAST(t.relname AS sql_identifier) AS table_name,
            CAST(NULL AS character_data) AS element_table_definition
-    FROM pg_namespace npg, pg_class pg, pg_propgraph_element e, pg_class t, pg_namespace nt
-    WHERE pg.relnamespace = npg.oid
-          AND e.pgepgid = pg.oid
-          AND e.pgerelid = t.oid
-          AND t.relnamespace = nt.oid
-          AND pg.relkind = 'g'
+    FROM pg_namespace npg
+         JOIN pg_class pg ON pg.relnamespace = npg.oid
+         JOIN LATERAL pg_get_propgraph_elements(pg.oid) e ON true
+         JOIN pg_class t ON e.relid = t.oid
+         JOIN pg_namespace nt ON t.relnamespace = nt.oid
+    WHERE pg.relkind = 'g'
           AND (NOT pg_is_other_temp_schema(npg.oid))
           AND (pg_has_role(pg.relowner, 'USAGE')
                OR has_table_privilege(pg.oid, 'SELECT'));
@@ -3204,16 +3199,12 @@ CREATE VIEW pg_label_properties AS
            CAST(current_database() AS sql_identifier) AS property_graph_catalog,
            CAST(npg.nspname AS sql_identifier) AS property_graph_schema,
            CAST(pg.relname AS sql_identifier) AS property_graph_name,
-           CAST(l.pgllabel AS sql_identifier) AS label_name,
-           CAST(pr.pgpname AS sql_identifier) AS property_name
-    FROM pg_namespace npg, pg_class pg, pg_propgraph_element e, pg_propgraph_label l, pg_propgraph_element_label el, pg_propgraph_label_property plp, pg_propgraph_property pr
-    WHERE pg.relnamespace = npg.oid
-          AND e.pgepgid = pg.oid
-          AND el.pgelelid = e.oid
-          AND plp.plpellabelid = el.oid
-          AND pr.oid = plp.plppropid
-          AND el.pgellabelid = l.oid
-          AND pg.relkind = 'g'
+           CAST(pr.label_name AS sql_identifier) AS label_name,
+           CAST(pr.prop_name AS sql_identifier) AS property_name
+    FROM pg_namespace npg
+         JOIN pg_class pg ON pg.relnamespace = npg.oid
+         JOIN LATERAL pg_get_propgraph_properties(pg.oid) pr ON true
+    WHERE pg.relkind = 'g'
           AND (NOT pg_is_other_temp_schema(npg.oid))
           AND (pg_has_role(pg.relowner, 'USAGE')
                OR has_table_privilege(pg.oid, 'SELECT'));
@@ -3227,14 +3218,15 @@ GRANT SELECT ON pg_label_properties TO PUBLIC;
  */
 
 CREATE VIEW pg_labels AS
-    SELECT CAST(current_database() AS sql_identifier) AS property_graph_catalog,
+    SELECT DISTINCT
+           CAST(current_database() AS sql_identifier) AS property_graph_catalog,
            CAST(npg.nspname AS sql_identifier) AS property_graph_schema,
            CAST(pg.relname AS sql_identifier) AS property_graph_name,
-           CAST(l.pgllabel AS sql_identifier) AS label_name
-    FROM pg_namespace npg, pg_class pg, pg_propgraph_label l
-    WHERE pg.relnamespace = npg.oid
-          AND l.pglpgid = pg.oid
-          AND pg.relkind = 'g'
+           CAST(l.label_name AS sql_identifier) AS label_name
+    FROM pg_namespace npg
+         JOIN pg_class pg ON pg.relnamespace = npg.oid
+         JOIN LATERAL pg_get_propgraph_labels(pg.oid) l ON true
+    WHERE pg.relkind = 'g'
           AND (NOT pg_is_other_temp_schema(npg.oid))
           AND (pg_has_role(pg.relowner, 'USAGE')
                OR has_table_privilege(pg.oid, 'SELECT'));
@@ -3248,10 +3240,11 @@ GRANT SELECT ON pg_labels TO PUBLIC;
  */
 
 CREATE VIEW pg_property_data_types AS
-    SELECT CAST(current_database() AS sql_identifier) AS property_graph_catalog,
+    SELECT DISTINCT
+           CAST(current_database() AS sql_identifier) AS property_graph_catalog,
            CAST(npg.nspname AS sql_identifier) AS property_graph_schema,
            CAST(pg.relname AS sql_identifier) AS property_graph_name,
-           CAST(pgp.pgpname AS sql_identifier) AS property_name,
+           CAST(pgp.prop_name AS sql_identifier) AS property_name,
 
            CAST(
              CASE WHEN t.typtype = 'd' THEN
@@ -3260,7 +3253,7 @@ CREATE VIEW pg_property_data_types AS
                     ELSE 'USER-DEFINED' END
              ELSE
                CASE WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'
-                    WHEN nt.nspname = 'pg_catalog' THEN format_type(pgp.pgptypid, null)
+                    WHEN nt.nspname = 'pg_catalog' THEN format_type(pgp.prop_typid, null)
                     ELSE 'USER-DEFINED' END
              END
              AS character_data)
@@ -3290,15 +3283,16 @@ CREATE VIEW pg_property_data_types AS
            CAST(null AS sql_identifier) AS scope_name,
 
            CAST(null AS cardinal_number) AS maximum_cardinality,
-           CAST(pgp.pgpname AS sql_identifier) AS dtd_identifier
+           CAST(pgp.prop_name AS sql_identifier) AS dtd_identifier
 
-    FROM pg_propgraph_property pgp
-         JOIN (pg_class pg JOIN pg_namespace npg ON (pg.relnamespace = npg.oid)) ON pgp.pgppgid = pg.oid
-         JOIN (pg_type t JOIN pg_namespace nt ON (t.typnamespace = nt.oid)) ON pgp.pgptypid = t.oid
+    FROM pg_class pg
+         JOIN pg_namespace npg ON pg.relnamespace = npg.oid
+         JOIN LATERAL pg_get_propgraph_properties(pg.oid) pgp ON true
+         JOIN (pg_type t JOIN pg_namespace nt ON (t.typnamespace = nt.oid)) ON pgp.prop_typid = t.oid
          LEFT JOIN (pg_type bt JOIN pg_namespace nbt ON (bt.typnamespace = nbt.oid))
            ON (t.typtype = 'd' AND t.typbasetype = bt.oid)
          LEFT JOIN (pg_collation c JOIN pg_namespace nc ON (c.collnamespace = nc.oid))
-           ON pgp.pgpcollation = c.oid AND (nc.nspname, c.collname) <> ('pg_catalog', 'default')
+           ON pgp.prop_collation = c.oid AND (nc.nspname, c.collname) <> ('pg_catalog', 'default')
 
     WHERE pg.relkind = 'g'
           AND (NOT pg_is_other_temp_schema(npg.oid))
