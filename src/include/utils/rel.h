@@ -117,6 +117,9 @@ typedef struct RelationData
 	TriggerDesc *trigdesc;		/* Trigger info, or NULL if rel has none */
 	/* use "struct" here to avoid needing to include rowsecurity.h: */
 	struct RowSecurityDesc *rd_rsdesc;	/* row security policies, or NULL */
+	/* use "struct" here to avoid needing to include parsenodes.h: */
+	struct PropertyGraphDef *rd_propgraph;	/* property graph def, or NULL */
+	MemoryContext rd_propgraphcxt;	/* private context for rd_propgraph */
 
 	/* data managed by RelationGetFKeyList: */
 	List	   *rd_fkeylist;	/* list of ForeignKeyCacheInfo (see below) */

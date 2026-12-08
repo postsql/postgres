@@ -19,6 +19,7 @@
 
 #include "access/genam.h"
 #include "access/htup_details.h"
+#include "access/relation.h"
 #include "access/table.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
@@ -54,6 +55,7 @@
 #include "utils/fmgroids.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
 #include "utils/syscache.h"
@@ -100,26 +102,53 @@ static void record_propgraph_dependencies(Oid pgdefOid, Oid pgrelid,
  */
 
 /*
- * Load and deserialize the PropertyGraphDef parse tree for a property graph.
+ * Load and deserialize the PropertyGraphDef parse tree for a property graph,
+ * caching the parsed tree in the relation's relcache entry (rd_propgraph,
+ * analogous to rd_rules for views) so repeated GRAPH_TABLE parse/rewrite calls
+ * avoid re-deserializing pg_propgraph.pgdef.
+ *
+ * Callers must treat the returned tree as read-only (copyObject() before
+ * mutating, as AlterPropGraph() does).
  */
 PropertyGraphDef *
 get_propgraph_def(Oid propgraphid)
 {
-	HeapTuple	tup;
-	Datum		datum;
-	char	   *defstr;
+	Relation	pgrel;
 	PropertyGraphDef *pgdef;
 
-	tup = SearchSysCache1(PROPGRAPHRELID, ObjectIdGetDatum(propgraphid));
-	if (!HeapTupleIsValid(tup))
-		elog(ERROR, "cache lookup failed for property graph %u", propgraphid);
+	pgrel = relation_open(propgraphid, AccessShareLock);
+	if (pgrel->rd_propgraph == NULL)
+	{
+		HeapTuple	tup;
+		Datum		datum;
+		char	   *defstr;
+		MemoryContext pgcxt;
+		MemoryContext oldcxt;
 
-	datum = SysCacheGetAttrNotNull(PROPGRAPHRELID, tup, Anum_pg_propgraph_pgdef);
-	defstr = TextDatumGetCString(datum);
-	ReleaseSysCache(tup);
+		tup = SearchSysCache1(PROPGRAPHRELID, ObjectIdGetDatum(propgraphid));
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for property graph %u", propgraphid);
 
-	pgdef = castNode(PropertyGraphDef, stringToNode(defstr));
-	pfree(defstr);
+		datum = SysCacheGetAttrNotNull(PROPGRAPHRELID, tup, Anum_pg_propgraph_pgdef);
+		defstr = TextDatumGetCString(datum);
+		ReleaseSysCache(tup);
+
+		pgcxt = AllocSetContextCreate(CurrentMemoryContext,
+									  "property graph cache",
+									  ALLOCSET_SMALL_SIZES);
+		MemoryContextSetIdentifier(pgcxt, RelationGetRelationName(pgrel));
+		oldcxt = MemoryContextSwitchTo(pgcxt);
+		pgdef = castNode(PropertyGraphDef, stringToNode(defstr));
+		MemoryContextSwitchTo(oldcxt);
+		pfree(defstr);
+
+		MemoryContextSetParent(pgcxt, CacheMemoryContext);
+		pgrel->rd_propgraph = pgdef;
+		pgrel->rd_propgraphcxt = pgcxt;
+	}
+
+	pgdef = pgrel->rd_propgraph;
+	relation_close(pgrel, NoLock);
 
 	return pgdef;
 }
@@ -1131,7 +1160,7 @@ AlterPropGraph(ParseState *pstate, const AlterPropGraphStmt *stmt)
 	}
 
 	ObjectAddressSet(pgaddress, RelationRelationId, pgrelid);
-	pgdef = get_propgraph_def(pgrelid);
+	pgdef = copyObject(get_propgraph_def(pgrelid));
 
 	foreach_node(PropGraphVertex, vertex, stmt->add_vertex_tables)
 	{
