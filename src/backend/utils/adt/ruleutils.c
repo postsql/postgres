@@ -34,11 +34,8 @@
 #include "catalog/pg_operator.h"
 #include "catalog/pg_partitioned_table.h"
 #include "catalog/pg_proc.h"
-#include "catalog/pg_propgraph_element.h"
-#include "catalog/pg_propgraph_element_label.h"
-#include "catalog/pg_propgraph_label.h"
-#include "catalog/pg_propgraph_label_property.h"
-#include "catalog/pg_propgraph_property.h"
+#include "catalog/pg_propgraph.h"
+#include "commands/propgraphcmds.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_trigger.h"
 #include "catalog/pg_type.h"
@@ -366,9 +363,9 @@ static char *pg_get_indexdef_worker(Oid indexrelid, int colno,
 									bool attrsOnly, bool keysOnly,
 									bool showTblSpc, bool inherits,
 									int prettyFlags, bool missing_ok);
-static void make_propgraphdef_elements(StringInfo buf, Oid pgrelid, char pgekind);
-static void make_propgraphdef_labels(StringInfo buf, Oid elid, const char *elalias, Oid elrelid);
-static void make_propgraphdef_properties(StringInfo buf, Oid ellabelid, Oid elrelid);
+static void make_propgraphdef_elements(StringInfo buf, const PropertyGraphDef *pgdef, char pgekind);
+static void make_propgraphdef_labels(StringInfo buf, const PropertyGraphElementDef *elem);
+static void make_propgraphdef_properties(StringInfo buf, const PropertyGraphLabelDef *lbl, Oid elrelid);
 static char *pg_get_statisticsobj_worker(Oid statextid, bool columns_only,
 										 bool missing_ok);
 static char *pg_get_partkeydef_worker(Oid relid, int prettyFlags,
@@ -1623,6 +1620,7 @@ pg_get_propgraphdef(PG_FUNCTION_ARGS)
 	Form_pg_class classform;
 	char	   *name;
 	char	   *nsp;
+	PropertyGraphDef *pgdef;
 
 	initStringInfo(&buf);
 
@@ -1645,312 +1643,173 @@ pg_get_propgraphdef(PG_FUNCTION_ARGS)
 
 	ReleaseSysCache(classtup);
 
-	make_propgraphdef_elements(&buf, pgrelid, PGEKIND_VERTEX);
-	make_propgraphdef_elements(&buf, pgrelid, PGEKIND_EDGE);
+	pgdef = get_propgraph_def(pgrelid);
+	make_propgraphdef_elements(&buf, pgdef, PGEKIND_VERTEX);
+	make_propgraphdef_elements(&buf, pgdef, PGEKIND_EDGE);
 
 	PG_RETURN_TEXT_P(string_to_text(buf.data));
 }
 
-/*
- * Generates a VERTEX TABLES (...) or EDGE TABLES (...) clause.  Pass in the
- * property graph relation OID and the element kind (vertex or edge).  Result
- * is appended to buf.
- */
 static void
-make_propgraphdef_elements(StringInfo buf, Oid pgrelid, char pgekind)
+append_attnum_list(StringInfo buf, Oid relid, const List *attnums)
 {
-	Relation	pgerel;
-	ScanKeyData scankey[1];
-	SysScanDesc scan;
-	bool		first;
-	HeapTuple	tup;
+	bool		first = true;
 
-	pgerel = table_open(PropgraphElementRelationId, AccessShareLock);
-
-	ScanKeyInit(&scankey[0],
-				Anum_pg_propgraph_element_pgepgid,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(pgrelid));
-
-	scan = systable_beginscan(pgerel, PropgraphElementAliasIndexId, true, NULL, 1, scankey);
-
-	first = true;
-	while ((tup = systable_getnext(scan)))
+	foreach_int(attnum, attnums)
 	{
-		Form_pg_propgraph_element pgeform = (Form_pg_propgraph_element) GETSTRUCT(tup);
-		char	   *relname;
-		Datum		datum;
-		bool		isnull;
+		if (!first)
+			appendStringInfoString(buf, ", ");
+		else
+			first = false;
+		appendStringInfoString(buf, quote_identifier(get_attname(relid, attnum, false)));
+	}
+}
 
-		if (pgeform->pgekind != pgekind)
-			continue;
+static int
+propgraph_elem_cmp_by_alias(const ListCell *a, const ListCell *b)
+{
+	const PropertyGraphElementDef *ea = lfirst_node(PropertyGraphElementDef, a);
+	const PropertyGraphElementDef *eb = lfirst_node(PropertyGraphElementDef, b);
+
+	return strcmp(ea->alias, eb->alias);
+}
+
+static void
+make_propgraphdef_elements(StringInfo buf, const PropertyGraphDef *pgdef, char pgekind)
+{
+	List	   *sorted = NIL;
+	bool		first = true;
+
+	foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
+	{
+		if (elem->kind == pgekind)
+			sorted = lappend(sorted, elem);
+	}
+
+	if (!sorted)
+		return;
+
+	list_sort(sorted, propgraph_elem_cmp_by_alias);
+
+	foreach_node(PropertyGraphElementDef, elem, sorted)
+	{
+		char	   *relname;
 
 		if (first)
 		{
-			appendStringInfo(buf, "\n    %s TABLES (\n", pgekind == PGEKIND_VERTEX ? "VERTEX" : "EDGE");
+			appendStringInfo(buf, "\n    %s TABLES (\n",
+							 pgekind == PGEKIND_VERTEX ? "VERTEX" : "EDGE");
 			first = false;
 		}
 		else
 			appendStringInfoString(buf, ",\n");
 
-		relname = get_rel_name(pgeform->pgerelid);
-		if (relname && strcmp(relname, NameStr(pgeform->pgealias)) == 0)
+		relname = get_rel_name(elem->relid);
+		if (relname && strcmp(relname, elem->alias) == 0)
 			appendStringInfo(buf, "        %s",
-							 generate_relation_name(pgeform->pgerelid, NIL));
+							 generate_relation_name(elem->relid, NIL));
 		else
 			appendStringInfo(buf, "        %s AS %s",
-							 generate_relation_name(pgeform->pgerelid, NIL),
-							 quote_identifier(NameStr(pgeform->pgealias)));
+							 generate_relation_name(elem->relid, NIL),
+							 quote_identifier(elem->alias));
 
-		datum = heap_getattr(tup, Anum_pg_propgraph_element_pgekey, RelationGetDescr(pgerel), &isnull);
-		if (!isnull)
-		{
-			appendStringInfoString(buf, " KEY (");
-			decompile_column_index_array(datum, pgeform->pgerelid, false, buf);
-			appendStringInfoChar(buf, ')');
-		}
-		else
-			elog(ERROR, "null pgekey for element %u", pgeform->oid);
+		appendStringInfoString(buf, " KEY (");
+		append_attnum_list(buf, elem->relid, elem->key_attnums);
+		appendStringInfoChar(buf, ')');
 
 		if (pgekind == PGEKIND_EDGE)
 		{
-			Datum		srckey;
-			Datum		srcref;
-			Datum		destkey;
-			Datum		destref;
-			HeapTuple	tup2;
-			Form_pg_propgraph_element pgeform2;
+			PropertyGraphElementDef *src = propgraph_find_element(pgdef, elem->src_vertex);
+			PropertyGraphElementDef *dst = propgraph_find_element(pgdef, elem->dest_vertex);
 
-			datum = heap_getattr(tup, Anum_pg_propgraph_element_pgesrckey, RelationGetDescr(pgerel), &isnull);
-			srckey = isnull ? 0 : datum;
-			datum = heap_getattr(tup, Anum_pg_propgraph_element_pgesrcref, RelationGetDescr(pgerel), &isnull);
-			srcref = isnull ? 0 : datum;
-			datum = heap_getattr(tup, Anum_pg_propgraph_element_pgedestkey, RelationGetDescr(pgerel), &isnull);
-			destkey = isnull ? 0 : datum;
-			datum = heap_getattr(tup, Anum_pg_propgraph_element_pgedestref, RelationGetDescr(pgerel), &isnull);
-			destref = isnull ? 0 : datum;
+			appendStringInfoString(buf, " SOURCE KEY (");
+			append_attnum_list(buf, elem->relid, elem->src_key_attnums);
+			appendStringInfo(buf, ") REFERENCES %s (", quote_identifier(src->alias));
+			append_attnum_list(buf, src->relid, elem->src_ref_attnums);
+			appendStringInfoChar(buf, ')');
 
-			appendStringInfoString(buf, " SOURCE");
-			tup2 = SearchSysCache1(PROPGRAPHELOID, ObjectIdGetDatum(pgeform->pgesrcvertexid));
-			if (!tup2)
-				elog(ERROR, "cache lookup failed for property graph element %u", pgeform->pgesrcvertexid);
-			pgeform2 = (Form_pg_propgraph_element) GETSTRUCT(tup2);
-			if (srckey)
-			{
-				appendStringInfoString(buf, " KEY (");
-				decompile_column_index_array(srckey, pgeform->pgerelid, false, buf);
-				appendStringInfo(buf, ") REFERENCES %s (", quote_identifier(NameStr(pgeform2->pgealias)));
-				decompile_column_index_array(srcref, pgeform2->pgerelid, false, buf);
-				appendStringInfoChar(buf, ')');
-			}
-			else
-				appendStringInfo(buf, " %s ", quote_identifier(NameStr(pgeform2->pgealias)));
-			ReleaseSysCache(tup2);
-
-			appendStringInfoString(buf, " DESTINATION");
-			tup2 = SearchSysCache1(PROPGRAPHELOID, ObjectIdGetDatum(pgeform->pgedestvertexid));
-			if (!tup2)
-				elog(ERROR, "cache lookup failed for property graph element %u", pgeform->pgedestvertexid);
-			pgeform2 = (Form_pg_propgraph_element) GETSTRUCT(tup2);
-			if (destkey)
-			{
-				appendStringInfoString(buf, " KEY (");
-				decompile_column_index_array(destkey, pgeform->pgerelid, false, buf);
-				appendStringInfo(buf, ") REFERENCES %s (", quote_identifier(NameStr(pgeform2->pgealias)));
-				decompile_column_index_array(destref, pgeform2->pgerelid, false, buf);
-				appendStringInfoChar(buf, ')');
-			}
-			else
-				appendStringInfo(buf, " %s", quote_identifier(NameStr(pgeform2->pgealias)));
-			ReleaseSysCache(tup2);
+			appendStringInfoString(buf, " DESTINATION KEY (");
+			append_attnum_list(buf, elem->relid, elem->dest_key_attnums);
+			appendStringInfo(buf, ") REFERENCES %s (", quote_identifier(dst->alias));
+			append_attnum_list(buf, dst->relid, elem->dest_ref_attnums);
+			appendStringInfoChar(buf, ')');
 		}
 
-		make_propgraphdef_labels(buf, pgeform->oid, NameStr(pgeform->pgealias), pgeform->pgerelid);
+		make_propgraphdef_labels(buf, elem);
 	}
-	if (!first)
-		appendStringInfoString(buf, "\n    )");
 
-	systable_endscan(scan);
-	table_close(pgerel, AccessShareLock);
+	appendStringInfoString(buf, "\n    )");
 }
-
-struct oid_str_pair
-{
-	Oid			oid;
-	char	   *str;
-};
 
 static int
-list_oid_str_pair_cmp_by_str(const ListCell *p1, const ListCell *p2)
+propgraph_label_cmp_by_name(const ListCell *a, const ListCell *b)
 {
-	struct oid_str_pair *v1 = lfirst(p1);
-	struct oid_str_pair *v2 = lfirst(p2);
+	const PropertyGraphLabelDef *la = lfirst_node(PropertyGraphLabelDef, a);
+	const PropertyGraphLabelDef *lb = lfirst_node(PropertyGraphLabelDef, b);
 
-	return strcmp(v1->str, v2->str);
+	return strcmp(la->labelname, lb->labelname);
 }
 
-/*
- * Generates label and properties list.  Pass in the element OID, the element
- * alias, and the graph relation OID.  Result is appended to buf.
- */
 static void
-make_propgraphdef_labels(StringInfo buf, Oid elid, const char *elalias, Oid elrelid)
+make_propgraphdef_labels(StringInfo buf, const PropertyGraphElementDef *elem)
 {
-	Relation	pglrel;
-	ScanKeyData scankey[1];
-	SysScanDesc scan;
-	int			count;
-	HeapTuple	tup;
-	List	   *label_list = NIL;
+	List	   *sorted = list_copy(elem->labels);
+	int			count = list_length(sorted);
 
-	pglrel = table_open(PropgraphElementLabelRelationId, AccessShareLock);
-
-	ScanKeyInit(&scankey[0],
-				Anum_pg_propgraph_element_label_pgelelid,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(elid));
-
-	/*
-	 * We want to output the labels in a deterministic order.  So we first
-	 * read all the data, then sort, then print it.
-	 */
-	scan = systable_beginscan(pglrel, PropgraphElementLabelElementLabelIndexId, true, NULL, 1, scankey);
-
-	while ((tup = systable_getnext(scan)))
-	{
-		Form_pg_propgraph_element_label pgelform = (Form_pg_propgraph_element_label) GETSTRUCT(tup);
-		struct oid_str_pair *osp;
-
-		osp = palloc_object(struct oid_str_pair);
-		osp->oid = pgelform->oid;
-		osp->str = get_propgraph_label_name(pgelform->pgellabelid);
-
-		label_list = lappend(label_list, osp);
-	}
-
-	systable_endscan(scan);
-	table_close(pglrel, AccessShareLock);
-
-	count = list_length(label_list);
-
-	/* Each element has at least one label. */
 	Assert(count > 0);
+	list_sort(sorted, propgraph_label_cmp_by_name);
 
-	/*
-	 * It is enough for the comparison function to compare just labels, since
-	 * all the labels of an element table should have distinct names.
-	 */
-	list_sort(label_list, list_oid_str_pair_cmp_by_str);
-
-	foreach_ptr(struct oid_str_pair, osp, label_list)
+	foreach_node(PropertyGraphLabelDef, lbl, sorted)
 	{
-		if (strcmp(osp->str, elalias) == 0)
+		if (strcmp(lbl->labelname, elem->alias) == 0)
 		{
-			/* If the default label is the only label, don't print anything. */
 			if (count != 1)
 				appendStringInfoString(buf, " DEFAULT LABEL");
 		}
 		else
-			appendStringInfo(buf, " LABEL %s", quote_identifier(osp->str));
+			appendStringInfo(buf, " LABEL %s", quote_identifier(lbl->labelname));
 
-		make_propgraphdef_properties(buf, osp->oid, elrelid);
+		make_propgraphdef_properties(buf, lbl, elem->relid);
 	}
 }
 
-/*
- * Helper function for make_propgraphdef_properties(): Sort (propname, expr)
- * pairs by name.
- */
 static int
-propdata_by_name_cmp(const ListCell *a, const ListCell *b)
+propgraph_prop_cmp_by_name(const ListCell *a, const ListCell *b)
 {
-	List	   *la = lfirst_node(List, a);
-	List	   *lb = lfirst_node(List, b);
-	char	   *pna = strVal(linitial(la));
-	char	   *pnb = strVal(linitial(lb));
+	const PropertyGraphPropertyDef *pa = lfirst_node(PropertyGraphPropertyDef, a);
+	const PropertyGraphPropertyDef *pb = lfirst_node(PropertyGraphPropertyDef, b);
 
-	return strcmp(pna, pnb);
+	return strcmp(pa->propname, pb->propname);
 }
 
-/*
- * Generates element table properties clause (PROPERTIES (...) or NO
- * PROPERTIES).  Pass in label OID and element table OID.  Result is appended
- * to buf.
- */
 static void
-make_propgraphdef_properties(StringInfo buf, Oid ellabelid, Oid elrelid)
+make_propgraphdef_properties(StringInfo buf, const PropertyGraphLabelDef *lbl, Oid elrelid)
 {
-	Relation	plprel;
-	ScanKeyData scankey[1];
-	SysScanDesc scan;
-	HeapTuple	tup;
-	List	   *outlist = NIL;
+	List	   *sorted = list_copy(lbl->properties);
 
-	plprel = table_open(PropgraphLabelPropertyRelationId, AccessShareLock);
+	list_sort(sorted, propgraph_prop_cmp_by_name);
 
-	ScanKeyInit(&scankey[0],
-				Anum_pg_propgraph_label_property_plpellabelid,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(ellabelid));
-
-	/*
-	 * We want to output the properties in a deterministic order.  So we first
-	 * read all the data, then sort, then print it.
-	 */
-	scan = systable_beginscan(plprel, PropgraphLabelPropertyLabelPropIndexId, true, NULL, 1, scankey);
-
-	while ((tup = systable_getnext(scan)))
+	if (sorted)
 	{
-		Form_pg_propgraph_label_property plpform = (Form_pg_propgraph_label_property) GETSTRUCT(tup);
-		Datum		exprDatum;
-		bool		isnull;
-		char	   *tmp;
-		Node	   *expr;
-		char	   *propname;
-
-		exprDatum = heap_getattr(tup, Anum_pg_propgraph_label_property_plpexpr, RelationGetDescr(plprel), &isnull);
-		Assert(!isnull);
-		tmp = TextDatumGetCString(exprDatum);
-		expr = stringToNode(tmp);
-		pfree(tmp);
-
-		propname = get_propgraph_property_name(plpform->plppropid);
-
-		outlist = lappend(outlist, list_make2(makeString(propname), expr));
-	}
-
-	systable_endscan(scan);
-	table_close(plprel, AccessShareLock);
-
-	list_sort(outlist, propdata_by_name_cmp);
-
-	if (outlist)
-	{
-		List	   *context;
-		ListCell   *lc;
+		List	   *context = deparse_context_for(get_relation_name(elrelid), elrelid);
 		bool		first = true;
-
-		context = deparse_context_for(get_relation_name(elrelid), elrelid);
 
 		appendStringInfoString(buf, " PROPERTIES (");
 
-		foreach(lc, outlist)
+		foreach_node(PropertyGraphPropertyDef, prop, sorted)
 		{
-			List	   *data = lfirst_node(List, lc);
-			char	   *propname = strVal(linitial(data));
-			Node	   *expr = lsecond(data);
-
 			if (first)
 				first = false;
 			else
 				appendStringInfoString(buf, ", ");
 
-			if (IsA(expr, Var) && strcmp(propname, get_attname(elrelid, castNode(Var, expr)->varattno, false)) == 0)
-				appendStringInfoString(buf, quote_identifier(propname));
+			if (IsA(prop->expr, Var) &&
+				strcmp(prop->propname, get_attname(elrelid, castNode(Var, prop->expr)->varattno, false)) == 0)
+				appendStringInfoString(buf, quote_identifier(prop->propname));
 			else
 				appendStringInfo(buf, "%s AS %s",
-								 deparse_expression_pretty(expr, context, false, false, 0, 0),
-								 quote_identifier(propname));
+								 deparse_expression_pretty(prop->expr, context, false, false, 0, 0),
+								 quote_identifier(prop->propname));
 		}
 
 		appendStringInfoChar(buf, ')');
@@ -8007,7 +7866,7 @@ get_graph_label_expr(Node *label_expr, deparse_context *context)
 			{
 				GraphLabelRef *lref = (GraphLabelRef *) label_expr;
 
-				appendStringInfoString(buf, quote_identifier(get_propgraph_label_name(lref->labelid)));
+				appendStringInfoString(buf, quote_identifier(lref->labelname));
 				break;
 			}
 
@@ -11235,7 +11094,7 @@ get_rule_expr(Node *node, deparse_context *context,
 			{
 				GraphPropertyRef *gpr = (GraphPropertyRef *) node;
 
-				appendStringInfo(buf, "%s.%s", quote_identifier(gpr->elvarname), quote_identifier(get_propgraph_property_name(gpr->propid)));
+				appendStringInfo(buf, "%s.%s", quote_identifier(gpr->elvarname), quote_identifier(gpr->propname));
 				break;
 			}
 

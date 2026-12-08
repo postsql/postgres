@@ -20422,15 +20422,15 @@ getDependencies(Archive *fout)
 						 "AND NOT (refclassid = 'pg_opfamily'::regclass AND amprocfamily = refobjid)\n");
 
 	/*
-	 * Translate dependencies of pg_propgraph_element entries into
-	 * dependencies of their parent pg_class entry.
+	 * Translate dependencies of pg_propgraph entries into dependencies of
+	 * their parent pg_class entry (analogous to pg_rewrite for views).
 	 */
 	if (fout->remoteVersion >= 190000)
 		appendPQExpBufferStr(query, "UNION ALL\n"
-							 "SELECT 'pg_class'::regclass AS classid, pgepgid AS objid, refclassid, refobjid, deptype "
-							 "FROM pg_depend d, pg_propgraph_element pge "
+							 "SELECT 'pg_class'::regclass AS classid, pgrelid AS objid, refclassid, refobjid, deptype "
+							 "FROM pg_depend d, pg_propgraph pg "
 							 "WHERE deptype NOT IN ('p', 'e', 'i') AND "
-							 "classid = 'pg_propgraph_element'::regclass AND objid = pge.oid\n");
+							 "classid = 'pg_propgraph'::regclass AND objid = pg.oid\n");
 
 	/* Sort the output for efficiency below */
 	appendPQExpBufferStr(query, "ORDER BY 1,2");

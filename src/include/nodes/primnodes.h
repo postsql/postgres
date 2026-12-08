@@ -2190,7 +2190,7 @@ typedef struct ReturningExpr
 typedef struct GraphLabelRef
 {
 	NodeTag		type;
-	Oid			labelid;
+	char	   *labelname;
 	ParseLoc	location;
 } GraphLabelRef;
 
@@ -2201,7 +2201,7 @@ typedef struct GraphPropertyRef
 {
 	Expr		xpr;
 	const char *elvarname;
-	Oid			propid;
+	char	   *propname;
 	Oid			typeId;
 	int32		typmod;
 	Oid			collation;

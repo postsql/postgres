@@ -18,8 +18,7 @@
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
-#include "catalog/pg_propgraph_label.h"
-#include "catalog/pg_propgraph_property.h"
+#include "commands/propgraphcmds.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "parser/parse_clause.h"
@@ -111,8 +110,8 @@ transformGraphTablePropertyRef(ParseState *pstate, ColumnRef *cref)
 		if (list_member(gpstate->variables, field1))
 		{
 			GraphPropertyRef *gpr;
-			HeapTuple	pgptup;
-			Form_pg_propgraph_property pgpform;
+			PropertyGraphDef *pgdef;
+			PropertyGraphPropInfo *pinfo;
 
 			/*
 			 * If we are transforming expression in an element pattern,
@@ -128,22 +127,20 @@ transformGraphTablePropertyRef(ParseState *pstate, ColumnRef *cref)
 							parser_errposition(pstate, cref->location));
 			}
 
-			gpr = makeNode(GraphPropertyRef);
-			pgptup = SearchSysCache2(PROPGRAPHPROPNAME, ObjectIdGetDatum(gpstate->graphid), CStringGetDatum(propname));
-			if (!HeapTupleIsValid(pgptup))
+			pgdef = get_propgraph_def(gpstate->graphid);
+			pinfo = propgraph_find_property(pgdef, propname);
+			if (!pinfo)
 				ereport(ERROR,
 						errcode(ERRCODE_SYNTAX_ERROR),
 						errmsg("property \"%s\" does not exist", propname));
-			pgpform = (Form_pg_propgraph_property) GETSTRUCT(pgptup);
 
+			gpr = makeNode(GraphPropertyRef);
 			gpr->location = cref->location;
 			gpr->elvarname = elvarname;
-			gpr->propid = pgpform->oid;
-			gpr->typeId = pgpform->pgptypid;
-			gpr->typmod = pgpform->pgptypmod;
-			gpr->collation = pgpform->pgpcollation;
-
-			ReleaseSysCache(pgptup);
+			gpr->propname = pstrdup(pinfo->propname);
+			gpr->typeId = pinfo->typid;
+			gpr->typmod = pinfo->typmod;
+			gpr->collation = pinfo->collation;
 
 			return (Node *) gpr;
 		}
@@ -179,20 +176,20 @@ transformLabelExpr(GraphTableParseState *gpstate, Node *labelexpr)
 			{
 				ColumnRef  *cref = (ColumnRef *) labelexpr;
 				const char *labelname;
-				Oid			labelid;
+				PropertyGraphDef *pgdef;
 				GraphLabelRef *lref;
 
 				Assert(list_length(cref->fields) == 1);
 				labelname = strVal(linitial(cref->fields));
 
-				labelid = GetSysCacheOid2(PROPGRAPHLABELNAME, Anum_pg_propgraph_label_oid, ObjectIdGetDatum(gpstate->graphid), CStringGetDatum(labelname));
-				if (!labelid)
+				pgdef = get_propgraph_def(gpstate->graphid);
+				if (!propgraph_has_label(pgdef, labelname))
 					ereport(ERROR,
 							errcode(ERRCODE_UNDEFINED_OBJECT),
 							errmsg("label \"%s\" does not exist in property graph \"%s\"", labelname, get_rel_name(gpstate->graphid)));
 
 				lref = makeNode(GraphLabelRef);
-				lref->labelid = labelid;
+				lref->labelname = pstrdup(labelname);
 				lref->location = cref->location;
 
 				result = (Node *) lref;

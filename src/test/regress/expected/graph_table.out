@@ -991,18 +991,15 @@ SELECT g.* FROM x1,
 -- error.
 ALTER PROPERTY GRAPH myshop ALTER VERTEX TABLE orders DROP LABEL orders; -- error
 ERROR:  cannot drop label orders of property graph myshop because other objects depend on it
-DETAIL:  view customers_us depends on label orders of property graph myshop
-HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DETAIL:  view customers_us depends on property graph myshop
 ALTER PROPERTY GRAPH myshop ALTER VERTEX TABLE customers
     ALTER LABEL customers DROP PROPERTIES (address);  -- error
 ERROR:  cannot drop property address of property graph myshop because other objects depend on it
-DETAIL:  view customers_us depends on property address of property graph myshop
-HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DETAIL:  view customers_us depends on property graph myshop
 ALTER PROPERTY GRAPH myshop ALTER VERTEX TABLE products
     ALTER LABEL products DROP PROPERTIES (price);  -- error
 ERROR:  cannot drop property price of property graph myshop because other objects depend on it
-DETAIL:  view customers_us depends on property price of property graph myshop
-HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DETAIL:  view customers_us depends on property graph myshop
 -- ruleutils reverse parsing
 SELECT pg_get_viewdef('customers_us'::regclass);
                                                                                                                                                                 pg_get_viewdef                                                                                                                                                                 

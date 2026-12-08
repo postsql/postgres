@@ -1,12 +1,17 @@
 /*-------------------------------------------------------------------------
  *
  * propgraphcmds.c
- *	  property graph manipulation
+ *	  property graph creation, alteration, and parse-tree catalog support
+ *
+ * Property graph definitions are stored as serialized PropertyGraphDef
+ * parse trees in pg_propgraph.pgdef (analogous to pg_rewrite for VIEWs).
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
- * src/backend/commands/propgraphcmds.c
+ *
+ * IDENTIFICATION
+ *	  src/backend/commands/propgraphcmds.c
  *
  *-------------------------------------------------------------------------
  */
@@ -14,28 +19,32 @@
 
 #include "access/genam.h"
 #include "access/htup_details.h"
-#include "access/nbtree.h"
 #include "access/table.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
+#include "catalog/dependency.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
+#include "catalog/objectaccess.h"
+#include "catalog/pg_am.h"
+#include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
-#include "catalog/pg_collation_d.h"
-#include "catalog/pg_operator_d.h"
-#include "catalog/pg_propgraph_element.h"
-#include "catalog/pg_propgraph_element_label.h"
-#include "catalog/pg_propgraph_label.h"
-#include "catalog/pg_propgraph_label_property.h"
-#include "catalog/pg_propgraph_property.h"
+#include "catalog/pg_collation.h"
+#include "catalog/pg_depend.h"
+#include "catalog/pg_operator.h"
+#include "catalog/pg_propgraph.h"
+#include "catalog/pg_rewrite.h"
+#include "catalog/pg_type.h"
 #include "commands/defrem.h"
 #include "commands/propgraphcmds.h"
 #include "commands/tablecmds.h"
+#include "funcapi.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "parser/parse_clause.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
-#include "parser/parse_oper.h"
 #include "parser/parse_relation.h"
 #include "parser/parse_target.h"
 #include "utils/acl.h"
@@ -47,204 +56,307 @@
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
 #include "utils/syscache.h"
+#include "utils/tuplestore.h"
 
 
-struct element_info
-{
-	Oid			elementid;
-	char		kind;
-	Oid			relid;
-	char	   *aliasname;
-	ArrayType  *key;
+static List *propgraph_element_get_key(ParseState *pstate,
+									   const List *key_clause,
+									   Relation element_rel,
+									   const char *aliasname,
+									   int location);
+static void propgraph_edge_get_ref_keys(ParseState *pstate,
+										const List *keycols,
+										const List *refcols,
+										Relation edge_rel,
+										Relation ref_rel,
+										const char *aliasname,
+										int location,
+										const char *type,
+										List **outkey,
+										List **outref,
+										List **outeqop);
+static List *attnum_list_from_columns(ParseState *pstate,
+									  const List *colnames,
+									  int location,
+									  Relation element_rel);
+static List *build_element_properties(Oid relid,
+									  const PropGraphProperties *properties);
+static List *build_element_labels(Oid relid,
+								  const char *aliasname,
+								  const List *raw_labels);
+static void validate_propgraph_def(PropertyGraphDef *pgdef);
+static Oid	store_propgraph_def(Oid pgrelid, PropertyGraphDef *pgdef,
+								bool is_update);
+static void record_propgraph_dependencies(Oid pgdefOid, Oid pgrelid,
+										  const PropertyGraphDef *pgdef);
 
-	char	   *srcvertex;
-	Oid			srcvertexid;
-	Oid			srcrelid;
-	ArrayType  *srckey;
-	ArrayType  *srcref;
-	ArrayType  *srceqop;
 
-	char	   *destvertex;
-	Oid			destvertexid;
-	Oid			destrelid;
-	ArrayType  *destkey;
-	ArrayType  *destref;
-	ArrayType  *desteqop;
-
-	List	   *labels;
-};
-
-
-static ArrayType *propgraph_element_get_key(ParseState *pstate, const List *key_clause, Relation element_rel,
-											const char *aliasname, int location);
-static void propgraph_edge_get_ref_keys(ParseState *pstate, const List *keycols, const List *refcols,
-										Relation edge_rel, Relation ref_rel,
-										const char *aliasname, int location, const char *type,
-										ArrayType **outkey, ArrayType **outref, ArrayType **outeqop);
-static AttrNumber *array_from_column_list(ParseState *pstate, const List *colnames, int location, Relation element_rel);
-static ArrayType *array_from_attnums(int numattrs, const AttrNumber *attnums);
-static Oid	insert_element_record(ObjectAddress pgaddress, struct element_info *einfo);
-static Oid	insert_label_record(Oid graphid, Oid peoid, const char *label);
-static void insert_property_records(Oid graphid, Oid ellabeloid, Oid pgerelid, const PropGraphProperties *properties);
-static void insert_property_record(Oid graphid, Oid ellabeloid, Oid pgerelid, const char *propname, const Expr *expr);
-static void check_element_properties(Oid peoid);
-static void check_element_label_properties(Oid ellabeloid);
-static void check_all_labels_properties(Oid pgrelid);
-static Oid	get_vertex_oid(ParseState *pstate, Oid pgrelid, const char *alias, int location);
-static Oid	get_edge_oid(ParseState *pstate, Oid pgrelid, const char *alias, int location);
-static Oid	get_element_relid(Oid peid);
-static List *get_graph_label_ids(Oid graphid);
-static List *get_label_element_label_ids(Oid labelid);
-static List *get_element_label_property_names(Oid ellabeloid);
-static List *get_graph_property_ids(Oid graphid);
-
+/* ================================================================
+ * Lookup & inspection helpers over PropertyGraphDef
+ * ================================================================
+ */
 
 /*
- * CREATE PROPERTY GRAPH
+ * Load and deserialize the PropertyGraphDef parse tree for a property graph.
  */
+PropertyGraphDef *
+get_propgraph_def(Oid propgraphid)
+{
+	HeapTuple	tup;
+	Datum		datum;
+	char	   *defstr;
+	PropertyGraphDef *pgdef;
+
+	tup = SearchSysCache1(PROPGRAPHRELID, ObjectIdGetDatum(propgraphid));
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "cache lookup failed for property graph %u", propgraphid);
+
+	datum = SysCacheGetAttrNotNull(PROPGRAPHRELID, tup, Anum_pg_propgraph_pgdef);
+	defstr = TextDatumGetCString(datum);
+	ReleaseSysCache(tup);
+
+	pgdef = castNode(PropertyGraphDef, stringToNode(defstr));
+	pfree(defstr);
+
+	return pgdef;
+}
+
+PropertyGraphElementDef *
+propgraph_find_element(const PropertyGraphDef *pgdef, const char *alias)
+{
+	foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
+	{
+		if (strcmp(elem->alias, alias) == 0)
+			return elem;
+	}
+	return NULL;
+}
+
+PropertyGraphPropInfo *
+propgraph_find_property(const PropertyGraphDef *pgdef, const char *propname)
+{
+	foreach_node(PropertyGraphPropInfo, prop, pgdef->properties)
+	{
+		if (strcmp(prop->propname, propname) == 0)
+			return prop;
+	}
+	return NULL;
+}
+
+bool
+propgraph_has_label(const PropertyGraphDef *pgdef, const char *labelname)
+{
+	foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
+	{
+		if (propgraph_elem_find_label(elem, labelname) != NULL)
+			return true;
+	}
+	return false;
+}
+
+PropertyGraphLabelDef *
+propgraph_elem_find_label(const PropertyGraphElementDef *elem,
+						  const char *labelname)
+{
+	foreach_node(PropertyGraphLabelDef, lbl, elem->labels)
+	{
+		if (strcmp(lbl->labelname, labelname) == 0)
+			return lbl;
+	}
+	return NULL;
+}
+
+PropertyGraphPropertyDef *
+propgraph_label_find_property(const PropertyGraphLabelDef *lbl,
+							  const char *propname)
+{
+	foreach_node(PropertyGraphPropertyDef, prop, lbl->properties)
+	{
+		if (strcmp(prop->propname, propname) == 0)
+			return prop;
+	}
+	return NULL;
+}
+
+bool
+propgraph_label_has_property(const PropertyGraphDef *pgdef,
+							 const char *labelname,
+							 const char *propname)
+{
+	foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
+	{
+		PropertyGraphLabelDef *lbl = propgraph_elem_find_label(elem, labelname);
+
+		if (lbl != NULL)
+			return (propgraph_label_find_property(lbl, propname) != NULL);
+	}
+	return false;
+}
+
+Node *
+propgraph_elem_find_property_expr(const PropertyGraphElementDef *elem,
+								  const char *propname)
+{
+	foreach_node(PropertyGraphLabelDef, lbl, elem->labels)
+	{
+		PropertyGraphPropertyDef *prop = propgraph_label_find_property(lbl, propname);
+
+		if (prop != NULL)
+			return prop->expr;
+	}
+	return NULL;
+}
+
+/* ================================================================
+ * Element construction helpers
+ * ================================================================
+ */
+
+static PropertyGraphElementDef *
+build_vertex_element_def(ParseState *pstate,
+						 const PropGraphVertex *vertex,
+						 char *components_persistence)
+{
+	PropertyGraphElementDef *elem = makeNode(PropertyGraphElementDef);
+	Relation	rel;
+
+	elem->kind = PGEKIND_VERTEX;
+	elem->relid = RangeVarGetRelidExtended(vertex->vtable, AccessShareLock, 0,
+										   RangeVarCallbackOwnsRelation, NULL);
+	rel = table_open(elem->relid, NoLock);
+
+	if (components_persistence && rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+		*components_persistence = RELPERSISTENCE_TEMP;
+
+	elem->alias = pstrdup(vertex->vtable->alias
+						  ? vertex->vtable->alias->aliasname
+						  : vertex->vtable->relname);
+	elem->key_attnums = propgraph_element_get_key(pstate, vertex->vkey, rel,
+												  elem->alias, vertex->location);
+	elem->labels = build_element_labels(elem->relid, elem->alias, vertex->labels);
+
+	table_close(rel, NoLock);
+	return elem;
+}
+
+static PropertyGraphElementDef *
+build_edge_element_def(ParseState *pstate,
+					   const PropGraphEdge *edge,
+					   const PropertyGraphDef *pgdef,
+					   char *components_persistence)
+{
+	PropertyGraphElementDef *elem = makeNode(PropertyGraphElementDef);
+	PropertyGraphElementDef *src_elem;
+	PropertyGraphElementDef *dest_elem;
+	Relation	rel;
+	Relation	srcrel;
+	Relation	destrel;
+
+	elem->kind = PGEKIND_EDGE;
+	elem->relid = RangeVarGetRelidExtended(edge->etable, AccessShareLock, 0,
+										   RangeVarCallbackOwnsRelation, NULL);
+	rel = table_open(elem->relid, NoLock);
+
+	if (components_persistence && rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+		*components_persistence = RELPERSISTENCE_TEMP;
+
+	elem->alias = pstrdup(edge->etable->alias
+						  ? edge->etable->alias->aliasname
+						  : edge->etable->relname);
+	elem->key_attnums = propgraph_element_get_key(pstate, edge->ekey, rel,
+												  elem->alias, edge->location);
+
+	src_elem = propgraph_find_element(pgdef, edge->esrcvertex);
+	if (!src_elem || src_elem->kind != PGEKIND_VERTEX)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+				 errmsg("source vertex \"%s\" of edge \"%s\" does not exist",
+						edge->esrcvertex, elem->alias),
+				 parser_errposition(pstate, edge->location)));
+
+	dest_elem = propgraph_find_element(pgdef, edge->edestvertex);
+	if (!dest_elem || dest_elem->kind != PGEKIND_VERTEX)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+				 errmsg("destination vertex \"%s\" of edge \"%s\" does not exist",
+						edge->edestvertex, elem->alias),
+				 parser_errposition(pstate, edge->location)));
+
+	elem->src_vertex = pstrdup(src_elem->alias);
+	elem->dest_vertex = pstrdup(dest_elem->alias);
+
+	srcrel = table_open(src_elem->relid, AccessShareLock);
+	destrel = table_open(dest_elem->relid, AccessShareLock);
+
+	propgraph_edge_get_ref_keys(pstate, edge->esrckey, edge->esrcvertexcols,
+								rel, srcrel, elem->alias, edge->location, "SOURCE",
+								&elem->src_key_attnums, &elem->src_ref_attnums,
+								&elem->src_eqops);
+	propgraph_edge_get_ref_keys(pstate, edge->edestkey, edge->edestvertexcols,
+								rel, destrel, elem->alias, edge->location, "DESTINATION",
+								&elem->dest_key_attnums, &elem->dest_ref_attnums,
+								&elem->dest_eqops);
+
+	table_close(destrel, NoLock);
+	table_close(srcrel, NoLock);
+
+	elem->labels = build_element_labels(elem->relid, elem->alias, edge->labels);
+
+	table_close(rel, NoLock);
+	return elem;
+}
+
+/* ================================================================
+ * CREATE PROPERTY GRAPH
+ * ================================================================
+ */
+
 ObjectAddress
 CreatePropGraph(ParseState *pstate, const CreatePropGraphStmt *stmt)
 {
 	CreateStmt *cstmt = makeNode(CreateStmt);
-	char		components_persistence;
-	ListCell   *lc;
+	PropertyGraphDef *pgdef = makeNode(PropertyGraphDef);
+	char		components_persistence = RELPERSISTENCE_PERMANENT;
 	ObjectAddress pgaddress;
-	List	   *vertex_infos = NIL;
-	List	   *edge_infos = NIL;
-	List	   *element_aliases = NIL;
-	List	   *element_oids = NIL;
+	Oid			pgdefOid;
 
 	if (stmt->pgname->relpersistence == RELPERSISTENCE_UNLOGGED)
 		ereport(ERROR,
 				(errcode(ERRCODE_SYNTAX_ERROR),
 				 errmsg("property graphs cannot be unlogged because they do not have storage")));
 
-	components_persistence = RELPERSISTENCE_PERMANENT;
-
-	foreach(lc, stmt->vertex_tables)
+	foreach_node(PropGraphVertex, vertex, stmt->vertex_tables)
 	{
-		PropGraphVertex *vertex = lfirst_node(PropGraphVertex, lc);
-		struct element_info *vinfo;
-		Relation	rel;
+		PropertyGraphElementDef *velem;
 
-		vinfo = palloc0_object(struct element_info);
-		vinfo->kind = PGEKIND_VERTEX;
-
-		vinfo->relid = RangeVarGetRelidExtended(vertex->vtable, AccessShareLock, 0, RangeVarCallbackOwnsRelation, NULL);
-
-		rel = table_open(vinfo->relid, NoLock);
-
-		if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
-			components_persistence = RELPERSISTENCE_TEMP;
-
-		if (vertex->vtable->alias)
-			vinfo->aliasname = vertex->vtable->alias->aliasname;
-		else
-			vinfo->aliasname = vertex->vtable->relname;
-
-		if (list_member(element_aliases, makeString(vinfo->aliasname)))
+		velem = build_vertex_element_def(pstate, vertex, &components_persistence);
+		if (propgraph_find_element(pgdef, velem->alias) != NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_DUPLICATE_TABLE),
-					 errmsg("alias \"%s\" used more than once as element table", vinfo->aliasname),
+					 errmsg("alias \"%s\" used more than once as element table",
+							velem->alias),
 					 parser_errposition(pstate, vertex->location)));
 
-		vinfo->key = propgraph_element_get_key(pstate, vertex->vkey, rel, vinfo->aliasname, vertex->location);
-
-		vinfo->labels = vertex->labels;
-
-		table_close(rel, NoLock);
-
-		vertex_infos = lappend(vertex_infos, vinfo);
-
-		element_aliases = lappend(element_aliases, makeString(vinfo->aliasname));
+		pgdef->elements = lappend(pgdef->elements, velem);
 	}
 
-	foreach(lc, stmt->edge_tables)
+	foreach_node(PropGraphEdge, edge, stmt->edge_tables)
 	{
-		PropGraphEdge *edge = lfirst_node(PropGraphEdge, lc);
-		struct element_info *einfo;
-		Relation	rel;
-		ListCell   *lc2;
-		Oid			srcrelid;
-		Oid			destrelid;
-		Relation	srcrel;
-		Relation	destrel;
+		PropertyGraphElementDef *eelem;
 
-		einfo = palloc0_object(struct element_info);
-		einfo->kind = PGEKIND_EDGE;
-
-		einfo->relid = RangeVarGetRelidExtended(edge->etable, AccessShareLock, 0, RangeVarCallbackOwnsRelation, NULL);
-
-		rel = table_open(einfo->relid, NoLock);
-
-		if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
-			components_persistence = RELPERSISTENCE_TEMP;
-
-		if (edge->etable->alias)
-			einfo->aliasname = edge->etable->alias->aliasname;
-		else
-			einfo->aliasname = edge->etable->relname;
-
-		if (list_member(element_aliases, makeString(einfo->aliasname)))
+		eelem = build_edge_element_def(pstate, edge, pgdef, &components_persistence);
+		if (propgraph_find_element(pgdef, eelem->alias) != NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_DUPLICATE_TABLE),
-					 errmsg("alias \"%s\" used more than once as element table", einfo->aliasname),
+					 errmsg("alias \"%s\" used more than once as element table",
+							eelem->alias),
 					 parser_errposition(pstate, edge->location)));
 
-		einfo->key = propgraph_element_get_key(pstate, edge->ekey, rel, einfo->aliasname, edge->location);
-
-		einfo->srcvertex = edge->esrcvertex;
-		einfo->destvertex = edge->edestvertex;
-
-		srcrelid = 0;
-		destrelid = 0;
-		foreach(lc2, vertex_infos)
-		{
-			struct element_info *vinfo = lfirst(lc2);
-
-			if (strcmp(vinfo->aliasname, edge->esrcvertex) == 0)
-				srcrelid = vinfo->relid;
-
-			if (strcmp(vinfo->aliasname, edge->edestvertex) == 0)
-				destrelid = vinfo->relid;
-
-			if (srcrelid && destrelid)
-				break;
-		}
-		if (!srcrelid)
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-					 errmsg("source vertex \"%s\" of edge \"%s\" does not exist",
-							edge->esrcvertex, einfo->aliasname),
-					 parser_errposition(pstate, edge->location)));
-		if (!destrelid)
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-					 errmsg("destination vertex \"%s\" of edge \"%s\" does not exist",
-							edge->edestvertex, einfo->aliasname),
-					 parser_errposition(pstate, edge->location)));
-
-		srcrel = table_open(srcrelid, NoLock);
-		destrel = table_open(destrelid, NoLock);
-
-		propgraph_edge_get_ref_keys(pstate, edge->esrckey, edge->esrcvertexcols, rel, srcrel,
-									einfo->aliasname, edge->location, "SOURCE",
-									&einfo->srckey, &einfo->srcref, &einfo->srceqop);
-		propgraph_edge_get_ref_keys(pstate, edge->edestkey, edge->edestvertexcols, rel, destrel,
-									einfo->aliasname, edge->location, "DESTINATION",
-									&einfo->destkey, &einfo->destref, &einfo->desteqop);
-
-		einfo->labels = edge->labels;
-
-		table_close(destrel, NoLock);
-		table_close(srcrel, NoLock);
-
-		table_close(rel, NoLock);
-
-		edge_infos = lappend(edge_infos, einfo);
-
-		element_aliases = lappend(element_aliases, makeString(einfo->aliasname));
+		pgdef->elements = lappend(pgdef->elements, eelem);
 	}
+
+	/* Validate graph-wide consistency and populate pgdef->properties */
+	validate_propgraph_def(pgdef);
 
 	cstmt->relation = stmt->pgname;
 	cstmt->oncommit = ONCOMMIT_NOOP;
@@ -253,8 +365,8 @@ CreatePropGraph(ParseState *pstate, const CreatePropGraphStmt *stmt)
 	 * Automatically make it temporary if any component tables are temporary
 	 * (see also DefineView()).
 	 */
-	if (stmt->pgname->relpersistence == RELPERSISTENCE_PERMANENT
-		&& components_persistence == RELPERSISTENCE_TEMP)
+	if (stmt->pgname->relpersistence == RELPERSISTENCE_PERMANENT &&
+		components_persistence == RELPERSISTENCE_TEMP)
 	{
 		cstmt->relation = copyObject(cstmt->relation);
 		cstmt->relation->relpersistence = RELPERSISTENCE_TEMP;
@@ -265,68 +377,24 @@ CreatePropGraph(ParseState *pstate, const CreatePropGraphStmt *stmt)
 
 	pgaddress = DefineRelation(cstmt, RELKIND_PROPGRAPH, InvalidOid, NULL, NULL);
 
-	foreach(lc, vertex_infos)
-	{
-		struct element_info *vinfo = lfirst(lc);
-		Oid			peoid;
-
-		peoid = insert_element_record(pgaddress, vinfo);
-		element_oids = lappend_oid(element_oids, peoid);
-	}
-
-	foreach(lc, edge_infos)
-	{
-		struct element_info *einfo = lfirst(lc);
-		Oid			peoid;
-		ListCell   *lc2;
-
-		/*
-		 * Look up the vertices again.  Now the vertices have OIDs assigned,
-		 * which we need.
-		 */
-		foreach(lc2, vertex_infos)
-		{
-			struct element_info *vinfo = lfirst(lc2);
-
-			if (strcmp(vinfo->aliasname, einfo->srcvertex) == 0)
-			{
-				einfo->srcvertexid = vinfo->elementid;
-				einfo->srcrelid = vinfo->relid;
-			}
-			if (strcmp(vinfo->aliasname, einfo->destvertex) == 0)
-			{
-				einfo->destvertexid = vinfo->elementid;
-				einfo->destrelid = vinfo->relid;
-			}
-			if (einfo->srcvertexid && einfo->destvertexid)
-				break;
-		}
-		Assert(einfo->srcvertexid);
-		Assert(einfo->destvertexid);
-		Assert(einfo->srcrelid);
-		Assert(einfo->destrelid);
-		peoid = insert_element_record(pgaddress, einfo);
-		element_oids = lappend_oid(element_oids, peoid);
-	}
+	pgdefOid = store_propgraph_def(pgaddress.objectId, pgdef, false);
+	record_propgraph_dependencies(pgdefOid, pgaddress.objectId, pgdef);
 
 	CommandCounterIncrement();
-
-	foreach_oid(peoid, element_oids)
-		check_element_properties(peoid);
-	check_all_labels_properties(pgaddress.objectId);
 
 	return pgaddress;
 }
 
-/*
- * Process the key clause specified for an element.  If key_clause is non-NIL,
- * then it is a list of column names.  Otherwise, the primary key of the
- * relation is used.  The return value is an array of column numbers.
+/* ================================================================
+ * Key, label, and property expression analysis
+ * ================================================================
  */
-static ArrayType *
-propgraph_element_get_key(ParseState *pstate, const List *key_clause, Relation element_rel, const char *aliasname, int location)
+
+static List *
+propgraph_element_get_key(ParseState *pstate, const List *key_clause,
+						  Relation element_rel, const char *aliasname, int location)
 {
-	ArrayType  *a;
+	List	   *attnums = NIL;
 
 	if (key_clause == NIL)
 	{
@@ -335,99 +403,71 @@ propgraph_element_get_key(ParseState *pstate, const List *key_clause, Relation e
 		if (!pkidx)
 			ereport(ERROR,
 					errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-					errmsg("no key specified and no suitable primary key exists for definition of element \"%s\"", aliasname),
+					errmsg("no key specified and no suitable primary key exists for definition of element \"%s\"",
+						   aliasname),
 					parser_errposition(pstate, location));
 		else
 		{
-			Relation	indexDesc;
+			Relation	indexDesc = index_open(pkidx, AccessShareLock);
+			int			nkeys = IndexRelationGetNumberOfKeyAttributes(indexDesc);
 
-			indexDesc = index_open(pkidx, AccessShareLock);
-			a = array_from_attnums(IndexRelationGetNumberOfKeyAttributes(indexDesc),
-								   indexDesc->rd_index->indkey.values);
+			for (int i = 0; i < nkeys; i++)
+				attnums = lappend_int(attnums, indexDesc->rd_index->indkey.values[i]);
 			index_close(indexDesc, NoLock);
 		}
 	}
 	else
-	{
-		a = array_from_attnums(list_length(key_clause),
-							   array_from_column_list(pstate, key_clause, location, element_rel));
-	}
+		attnums = attnum_list_from_columns(pstate, key_clause, location, element_rel);
 
-	return a;
+	return attnums;
 }
 
-/*
- * Process the source or destination link of an edge.
- *
- * keycols and refcols are column names representing the local and referenced
- * (vertex) columns.  If they are both NIL, a matching foreign key is looked
- * up.
- *
- * edge_rel and ref_rel are the local and referenced element tables.
- *
- * aliasname, location, and type are for error messages.  type is either
- * "SOURCE" or "DESTINATION".
- *
- * The outputs are arrays of column numbers in outkey and outref.
- */
 static void
-propgraph_edge_get_ref_keys(ParseState *pstate, const List *keycols, const List *refcols,
+propgraph_edge_get_ref_keys(ParseState *pstate,
+							const List *keycols, const List *refcols,
 							Relation edge_rel, Relation ref_rel,
 							const char *aliasname, int location, const char *type,
-							ArrayType **outkey, ArrayType **outref, ArrayType **outeqop)
+							List **outkey, List **outref, List **outeqop)
 {
-	int			nkeys;
-	AttrNumber *keyattnums;
-	AttrNumber *refattnums;
-	Oid		   *keyeqops;
-	Datum	   *datums;
+	List	   *keyattnums = NIL;
+	List	   *refattnums = NIL;
+	List	   *keyeqops = NIL;
 
 	Assert((keycols && refcols) || (!keycols && !refcols));
 
 	if (keycols)
 	{
+		ListCell   *lc1,
+				   *lc2;
+
 		if (list_length(keycols) != list_length(refcols))
 			ereport(ERROR,
 					errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-					errmsg("mismatching number of columns in %s vertex definition of edge \"%s\"", type, aliasname),
+					errmsg("mismatching number of columns in %s vertex definition of edge \"%s\"",
+						   type, aliasname),
 					parser_errposition(pstate, location));
 
-		nkeys = list_length(keycols);
-		keyattnums = array_from_column_list(pstate, keycols, location, edge_rel);
-		refattnums = array_from_column_list(pstate, refcols, location, ref_rel);
-		keyeqops = palloc_array(Oid, nkeys);
+		keyattnums = attnum_list_from_columns(pstate, keycols, location, edge_rel);
+		refattnums = attnum_list_from_columns(pstate, refcols, location, ref_rel);
 
-		for (int i = 0; i < nkeys; i++)
+		forboth(lc1, keyattnums, lc2, refattnums)
 		{
-			Oid			keytype;
-			int32		keytypmod;
-			Oid			keycoll;
-			Oid			reftype;
-			int32		reftypmod;
-			Oid			refcoll;
-			Oid			opc;
-			Oid			opf;
-			StrategyNumber strategy;
+			AttrNumber	katt = lfirst_int(lc1);
+			AttrNumber	ratt = lfirst_int(lc2);
+			Oid			keytype,
+						reftype;
+			int32		keytypmod,
+						reftypmod;
+			Oid			keycoll,
+						refcoll;
+			Oid			opc,
+						opf;
+			Oid			eqop = InvalidOid;
+			StrategyNumber strategy = BTEqualStrategyNumber;
 
-			/*
-			 * Lookup equality operator to be used for edge and vertex key.
-			 * Vertex key is equivalent to primary key and edge key is similar
-			 * to foreign key since edge key references vertex key. Hence
-			 * vertex key is used as left operand and edge key is used as
-			 * right operand. The method used to find the equality operators
-			 * is similar to the method used to find equality operators for
-			 * FK/PK comparison in ATAddForeignKeyConstraint() except that
-			 * opclass of the vertex key type is used as a starting point.
-			 * Since we need only equality operators we use both BT and HASH
-			 * strategies.
-			 *
-			 * If the required operators do not exist, we can not construct
-			 * quals linking an edge to its adjacent vertices.
-			 */
-			get_atttypetypmodcoll(RelationGetRelid(edge_rel), keyattnums[i], &keytype, &keytypmod, &keycoll);
-			get_atttypetypmodcoll(RelationGetRelid(ref_rel), refattnums[i], &reftype, &reftypmod, &refcoll);
-			keyeqops[i] = InvalidOid;
-			strategy = BTEqualStrategyNumber;
+			get_atttypetypmodcoll(RelationGetRelid(edge_rel), katt, &keytype, &keytypmod, &keycoll);
+			get_atttypetypmodcoll(RelationGetRelid(ref_rel), ratt, &reftype, &reftypmod, &refcoll);
+
 			opc = GetDefaultOpClass(reftype, BTREE_AM_OID);
 			if (!OidIsValid(opc))
 			{
@@ -439,32 +479,20 @@ propgraph_edge_get_ref_keys(ParseState *pstate, const List *keycols, const List 
 				opf = get_opclass_family(opc);
 				if (OidIsValid(opf))
 				{
-					keyeqops[i] = get_opfamily_member(opf, reftype, keytype, strategy);
-					if (!OidIsValid(keyeqops[i]))
-					{
-						/* Last resort, implicit cast. */
-						if (can_coerce_type(1, &keytype, &reftype, COERCION_IMPLICIT))
-							keyeqops[i] = get_opfamily_member(opf, reftype, reftype, strategy);
-					}
+					eqop = get_opfamily_member(opf, reftype, keytype, strategy);
+					if (!OidIsValid(eqop) &&
+						can_coerce_type(1, &keytype, &reftype, COERCION_IMPLICIT))
+						eqop = get_opfamily_member(opf, reftype, reftype, strategy);
 				}
 			}
 
-			if (!OidIsValid(keyeqops[i]))
+			if (!OidIsValid(eqop))
 				ereport(ERROR,
 						errcode(ERRCODE_SYNTAX_ERROR),
 						errmsg("no equality operator exists for %s key comparison of edge \"%s\"",
 							   type, aliasname),
 						parser_errposition(pstate, location));
 
-			/*
-			 * If collations of key attribute and referenced attribute are
-			 * different, an edge may end up being adjacent to undesired
-			 * vertices.  Prohibit such a case.
-			 *
-			 * PK/FK allows different collations as long as they are
-			 * deterministic for backward compatibility. But we can be a bit
-			 * stricter here and follow SQL standard.
-			 */
 			if (keycoll != refcoll &&
 				keycoll != DEFAULT_COLLATION_OID && refcoll != DEFAULT_COLLATION_OID &&
 				OidIsValid(keycoll) && OidIsValid(refcoll))
@@ -474,6 +502,8 @@ propgraph_edge_get_ref_keys(ParseState *pstate, const List *keycols, const List 
 							   type, aliasname,
 							   get_collation_name(keycoll), get_collation_name(refcoll)),
 						parser_errposition(pstate, location));
+
+			keyeqops = lappend_oid(keyeqops, eqop);
 		}
 	}
 	else
@@ -487,7 +517,8 @@ propgraph_edge_get_ref_keys(ParseState *pstate, const List *keycols, const List 
 				if (fk)
 					ereport(ERROR,
 							errcode(ERRCODE_SYNTAX_ERROR),
-							errmsg("more than one suitable foreign key exists for %s key of edge \"%s\"", type, aliasname),
+							errmsg("more than one suitable foreign key exists for %s key of edge \"%s\"",
+								   type, aliasname),
 							parser_errposition(pstate, location));
 				fk = tmp;
 			}
@@ -496,366 +527,80 @@ propgraph_edge_get_ref_keys(ParseState *pstate, const List *keycols, const List 
 		if (!fk)
 			ereport(ERROR,
 					errcode(ERRCODE_SYNTAX_ERROR),
-					errmsg("no %s key specified and no suitable foreign key exists for definition of edge \"%s\"", type, aliasname),
+					errmsg("no %s key specified and no suitable foreign key exists for definition of edge \"%s\"",
+						   type, aliasname),
 					parser_errposition(pstate, location));
 
-		nkeys = fk->nkeys;
-		keyattnums = fk->conkey;
-		refattnums = fk->confkey;
-		keyeqops = fk->conpfeqop;
+		for (int i = 0; i < fk->nkeys; i++)
+		{
+			keyattnums = lappend_int(keyattnums, fk->conkey[i]);
+			refattnums = lappend_int(refattnums, fk->confkey[i]);
+			keyeqops = lappend_oid(keyeqops, fk->conpfeqop[i]);
+		}
 	}
 
-	*outkey = array_from_attnums(nkeys, keyattnums);
-	*outref = array_from_attnums(nkeys, refattnums);
-	datums = palloc_array(Datum, nkeys);
-	for (int i = 0; i < nkeys; i++)
-		datums[i] = ObjectIdGetDatum(keyeqops[i]);
-	*outeqop = construct_array_builtin(datums, nkeys, OIDOID);
+	*outkey = keyattnums;
+	*outref = refattnums;
+	*outeqop = keyeqops;
 }
 
-/*
- * Convert list of column names in the specified relation into an array of
- * column numbers.
- */
-static AttrNumber *
-array_from_column_list(ParseState *pstate, const List *colnames, int location, Relation element_rel)
+static List *
+attnum_list_from_columns(ParseState *pstate, const List *colnames,
+						 int location, Relation element_rel)
 {
-	int			numattrs;
-	AttrNumber *attnums;
-	int			i;
-	ListCell   *lc;
+	Oid			relid = RelationGetRelid(element_rel);
+	List	   *attnums = NIL;
 
-	numattrs = list_length(colnames);
-	attnums = palloc_array(AttrNumber, numattrs);
-
-	i = 0;
-	foreach(lc, colnames)
+	foreach_node(String, col, colnames)
 	{
-		char	   *colname = strVal(lfirst(lc));
-		Oid			relid = RelationGetRelid(element_rel);
-		AttrNumber	attnum;
+		char	   *colname = strVal(col);
+		AttrNumber	attnum = get_attnum(relid, colname);
 
-		attnum = get_attnum(relid, colname);
 		if (!attnum)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_COLUMN),
 					 errmsg("column \"%s\" of relation \"%s\" does not exist",
 							colname, get_rel_name(relid)),
 					 parser_errposition(pstate, location)));
-		attnums[i++] = attnum;
-	}
 
-	for (int j = 0; j < numattrs; j++)
-	{
-		for (int k = j + 1; k < numattrs; k++)
-		{
-			if (attnums[j] == attnums[k])
-				ereport(ERROR,
-						(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-						 errmsg("graph key columns list must not contain duplicates"),
-						 parser_errposition(pstate, location)));
-		}
+		if (list_member_int(attnums, attnum))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("graph key columns list must not contain duplicates"),
+					 parser_errposition(pstate, location)));
+
+		attnums = lappend_int(attnums, attnum);
 	}
 
 	return attnums;
 }
 
-static ArrayType *
-array_from_attnums(int numattrs, const AttrNumber *attnums)
-{
-	Datum	   *attnumsd;
-
-	attnumsd = palloc_array(Datum, numattrs);
-
-	for (int i = 0; i < numattrs; i++)
-		attnumsd[i] = Int16GetDatum(attnums[i]);
-
-	return construct_array_builtin(attnumsd, numattrs, INT2OID);
-}
-
-static void
-array_of_attnums_to_objectaddrs(Oid relid, ArrayType *arr, ObjectAddresses *addrs)
-{
-	Datum	   *attnumsd;
-	int			numattrs;
-
-	deconstruct_array_builtin(arr, INT2OID, &attnumsd, NULL, &numattrs);
-
-	for (int i = 0; i < numattrs; i++)
-	{
-		ObjectAddress referenced;
-
-		ObjectAddressSubSet(referenced, RelationRelationId, relid, DatumGetInt16(attnumsd[i]));
-		add_exact_object_address(&referenced, addrs);
-	}
-}
-
-static void
-array_of_opers_to_objectaddrs(ArrayType *arr, ObjectAddresses *addrs)
-{
-	Datum	   *opersd;
-	int			numopers;
-
-	deconstruct_array_builtin(arr, OIDOID, &opersd, NULL, &numopers);
-
-	for (int i = 0; i < numopers; i++)
-	{
-		ObjectAddress referenced;
-
-		ObjectAddressSet(referenced, OperatorRelationId, DatumGetObjectId(opersd[i]));
-		add_exact_object_address(&referenced, addrs);
-	}
-}
-
-/*
- * Insert a record for an element into the pg_propgraph_element catalog.  Also
- * inserts labels and properties into their respective catalogs.
- */
-static Oid
-insert_element_record(ObjectAddress pgaddress, struct element_info *einfo)
-{
-	Oid			graphid = pgaddress.objectId;
-	Relation	rel;
-	NameData	aliasname;
-	Oid			peoid;
-	Datum		values[Natts_pg_propgraph_element] = {0};
-	bool		nulls[Natts_pg_propgraph_element] = {0};
-	HeapTuple	tup;
-	ObjectAddress myself;
-	ObjectAddress referenced;
-	ObjectAddresses *addrs;
-
-	rel = table_open(PropgraphElementRelationId, RowExclusiveLock);
-
-	peoid = GetNewOidWithIndex(rel, PropgraphElementObjectIndexId, Anum_pg_propgraph_element_oid);
-	einfo->elementid = peoid;
-	values[Anum_pg_propgraph_element_oid - 1] = ObjectIdGetDatum(peoid);
-	values[Anum_pg_propgraph_element_pgepgid - 1] = ObjectIdGetDatum(graphid);
-	values[Anum_pg_propgraph_element_pgerelid - 1] = ObjectIdGetDatum(einfo->relid);
-	namestrcpy(&aliasname, einfo->aliasname);
-	values[Anum_pg_propgraph_element_pgealias - 1] = NameGetDatum(&aliasname);
-	values[Anum_pg_propgraph_element_pgekind - 1] = CharGetDatum(einfo->kind);
-	values[Anum_pg_propgraph_element_pgesrcvertexid - 1] = ObjectIdGetDatum(einfo->srcvertexid);
-	values[Anum_pg_propgraph_element_pgedestvertexid - 1] = ObjectIdGetDatum(einfo->destvertexid);
-	values[Anum_pg_propgraph_element_pgekey - 1] = PointerGetDatum(einfo->key);
-
-	if (einfo->srckey)
-		values[Anum_pg_propgraph_element_pgesrckey - 1] = PointerGetDatum(einfo->srckey);
-	else
-		nulls[Anum_pg_propgraph_element_pgesrckey - 1] = true;
-	if (einfo->srcref)
-		values[Anum_pg_propgraph_element_pgesrcref - 1] = PointerGetDatum(einfo->srcref);
-	else
-		nulls[Anum_pg_propgraph_element_pgesrcref - 1] = true;
-	if (einfo->srceqop)
-		values[Anum_pg_propgraph_element_pgesrceqop - 1] = PointerGetDatum(einfo->srceqop);
-	else
-		nulls[Anum_pg_propgraph_element_pgesrceqop - 1] = true;
-	if (einfo->destkey)
-		values[Anum_pg_propgraph_element_pgedestkey - 1] = PointerGetDatum(einfo->destkey);
-	else
-		nulls[Anum_pg_propgraph_element_pgedestkey - 1] = true;
-	if (einfo->destref)
-		values[Anum_pg_propgraph_element_pgedestref - 1] = PointerGetDatum(einfo->destref);
-	else
-		nulls[Anum_pg_propgraph_element_pgedestref - 1] = true;
-	if (einfo->desteqop)
-		values[Anum_pg_propgraph_element_pgedesteqop - 1] = PointerGetDatum(einfo->desteqop);
-	else
-		nulls[Anum_pg_propgraph_element_pgedesteqop - 1] = true;
-
-	tup = heap_form_tuple(RelationGetDescr(rel), values, nulls);
-	CatalogTupleInsert(rel, tup);
-	heap_freetuple(tup);
-
-	ObjectAddressSet(myself, PropgraphElementRelationId, peoid);
-
-	/* Add dependency on the property graph */
-	recordDependencyOn(&myself, &pgaddress, DEPENDENCY_AUTO);
-
-	addrs = new_object_addresses();
-
-	/* Add dependency on the relation */
-	ObjectAddressSet(referenced, RelationRelationId, einfo->relid);
-	add_exact_object_address(&referenced, addrs);
-	array_of_attnums_to_objectaddrs(einfo->relid, einfo->key, addrs);
-
-	/*
-	 * Add dependencies on vertices and equality operators used for key
-	 * comparison.
-	 */
-	if (einfo->srcvertexid)
-	{
-		ObjectAddressSet(referenced, PropgraphElementRelationId, einfo->srcvertexid);
-		add_exact_object_address(&referenced, addrs);
-		array_of_attnums_to_objectaddrs(einfo->relid, einfo->srckey, addrs);
-		array_of_attnums_to_objectaddrs(einfo->srcrelid, einfo->srcref, addrs);
-		array_of_opers_to_objectaddrs(einfo->srceqop, addrs);
-	}
-	if (einfo->destvertexid)
-	{
-		ObjectAddressSet(referenced, PropgraphElementRelationId, einfo->destvertexid);
-		add_exact_object_address(&referenced, addrs);
-		array_of_attnums_to_objectaddrs(einfo->relid, einfo->destkey, addrs);
-		array_of_attnums_to_objectaddrs(einfo->destrelid, einfo->destref, addrs);
-		array_of_opers_to_objectaddrs(einfo->desteqop, addrs);
-	}
-
-	record_object_address_dependencies(&myself, addrs, DEPENDENCY_NORMAL);
-
-	table_close(rel, NoLock);
-
-	if (einfo->labels)
-	{
-		ListCell   *lc;
-
-		foreach(lc, einfo->labels)
-		{
-			PropGraphLabelAndProperties *lp = lfirst_node(PropGraphLabelAndProperties, lc);
-			Oid			ellabeloid;
-
-			if (lp->label)
-				ellabeloid = insert_label_record(graphid, peoid, lp->label);
-			else
-				ellabeloid = insert_label_record(graphid, peoid, einfo->aliasname);
-			insert_property_records(graphid, ellabeloid, einfo->relid, lp->properties);
-
-			CommandCounterIncrement();
-		}
-	}
-	else
-	{
-		Oid			ellabeloid;
-		PropGraphProperties *pr = makeNode(PropGraphProperties);
-
-		pr->all = true;
-		pr->location = -1;
-
-		ellabeloid = insert_label_record(graphid, peoid, einfo->aliasname);
-		insert_property_records(graphid, ellabeloid, einfo->relid, pr);
-	}
-
-	return peoid;
-}
-
-/*
- * Insert records for a label into the pg_propgraph_label and
- * pg_propgraph_element_label catalogs, and register dependencies.
- *
- * Returns the OID of the new pg_propgraph_element_label record.
- */
-static Oid
-insert_label_record(Oid graphid, Oid peoid, const char *label)
-{
-	Oid			labeloid;
-	Oid			ellabeloid;
-
-	/*
-	 * Insert into pg_propgraph_label if not already existing.
-	 */
-	labeloid = GetSysCacheOid2(PROPGRAPHLABELNAME, Anum_pg_propgraph_label_oid, ObjectIdGetDatum(graphid), CStringGetDatum(label));
-	if (!labeloid)
-	{
-		Relation	rel;
-		Datum		values[Natts_pg_propgraph_label] = {0};
-		bool		nulls[Natts_pg_propgraph_label] = {0};
-		NameData	labelname;
-		HeapTuple	tup;
-		ObjectAddress myself;
-		ObjectAddress referenced;
-
-		rel = table_open(PropgraphLabelRelationId, RowExclusiveLock);
-
-		labeloid = GetNewOidWithIndex(rel, PropgraphLabelObjectIndexId, Anum_pg_propgraph_label_oid);
-		values[Anum_pg_propgraph_label_oid - 1] = ObjectIdGetDatum(labeloid);
-		values[Anum_pg_propgraph_label_pglpgid - 1] = ObjectIdGetDatum(graphid);
-		namestrcpy(&labelname, label);
-		values[Anum_pg_propgraph_label_pgllabel - 1] = NameGetDatum(&labelname);
-
-		tup = heap_form_tuple(RelationGetDescr(rel), values, nulls);
-		CatalogTupleInsert(rel, tup);
-		heap_freetuple(tup);
-
-		ObjectAddressSet(myself, PropgraphLabelRelationId, labeloid);
-
-		ObjectAddressSet(referenced, RelationRelationId, graphid);
-		recordDependencyOn(&myself, &referenced, DEPENDENCY_AUTO);
-
-		table_close(rel, NoLock);
-	}
-
-	/*
-	 * Insert into pg_propgraph_element_label
-	 */
-	if (SearchSysCacheExists2(PROPGRAPHELEMENTLABELELEMENTLABEL,
-							  ObjectIdGetDatum(peoid),
-							  ObjectIdGetDatum(labeloid)))
-		ereport(ERROR,
-				errcode(ERRCODE_DUPLICATE_OBJECT),
-				errmsg("label \"%s\" already exists", label));
-	else
-	{
-		Relation	rel;
-		Datum		values[Natts_pg_propgraph_element_label] = {0};
-		bool		nulls[Natts_pg_propgraph_element_label] = {0};
-		HeapTuple	tup;
-		ObjectAddress myself;
-		ObjectAddress referenced;
-
-		rel = table_open(PropgraphElementLabelRelationId, RowExclusiveLock);
-
-		ellabeloid = GetNewOidWithIndex(rel, PropgraphElementLabelObjectIndexId, Anum_pg_propgraph_element_label_oid);
-		values[Anum_pg_propgraph_element_label_oid - 1] = ObjectIdGetDatum(ellabeloid);
-		values[Anum_pg_propgraph_element_label_pgellabelid - 1] = ObjectIdGetDatum(labeloid);
-		values[Anum_pg_propgraph_element_label_pgelelid - 1] = ObjectIdGetDatum(peoid);
-
-		tup = heap_form_tuple(RelationGetDescr(rel), values, nulls);
-		CatalogTupleInsert(rel, tup);
-		heap_freetuple(tup);
-
-		ObjectAddressSet(myself, PropgraphElementLabelRelationId, ellabeloid);
-
-		ObjectAddressSet(referenced, PropgraphLabelRelationId, labeloid);
-		recordDependencyOn(&myself, &referenced, DEPENDENCY_AUTO);
-		ObjectAddressSet(referenced, PropgraphElementRelationId, peoid);
-		recordDependencyOn(&myself, &referenced, DEPENDENCY_AUTO);
-
-		table_close(rel, NoLock);
-	}
-
-	return ellabeloid;
-}
-
-/*
- * Insert records for properties into the pg_propgraph_property catalog.
- */
-static void
-insert_property_records(Oid graphid, Oid ellabeloid, Oid pgerelid, const PropGraphProperties *properties)
+static List *
+build_element_properties(Oid relid, const PropGraphProperties *properties)
 {
 	List	   *proplist = NIL;
+	List	   *result = NIL;
 	ParseState *pstate;
 	ParseNamespaceItem *nsitem;
 	List	   *tp;
 	Relation	rel;
-	ListCell   *lc;
 
 	if (properties->all)
 	{
-		Relation	attRelation;
-		SysScanDesc scan;
+		Relation	attRelation = table_open(AttributeRelationId, RowShareLock);
 		ScanKeyData key[1];
-		HeapTuple	attributeTuple;
+		SysScanDesc scan;
+		HeapTuple	attTup;
 
-		attRelation = table_open(AttributeRelationId, RowShareLock);
 		ScanKeyInit(&key[0],
 					Anum_pg_attribute_attrelid,
 					BTEqualStrategyNumber, F_OIDEQ,
-					ObjectIdGetDatum(pgerelid));
+					ObjectIdGetDatum(relid));
 		scan = systable_beginscan(attRelation, AttributeRelidNumIndexId,
 								  true, NULL, 1, key);
-		while (HeapTupleIsValid(attributeTuple = systable_getnext(scan)))
+		while (HeapTupleIsValid(attTup = systable_getnext(scan)))
 		{
-			Form_pg_attribute att = (Form_pg_attribute) GETSTRUCT(attributeTuple);
+			Form_pg_attribute att = (Form_pg_attribute) GETSTRUCT(attTup);
 			ColumnRef  *cr;
 			ResTarget  *rt;
 
@@ -863,11 +608,10 @@ insert_property_records(Oid graphid, Oid ellabeloid, Oid pgerelid, const PropGra
 				continue;
 
 			cr = makeNode(ColumnRef);
-			rt = makeNode(ResTarget);
-
 			cr->fields = list_make1(makeString(pstrdup(NameStr(att->attname))));
 			cr->location = -1;
 
+			rt = makeNode(ResTarget);
 			rt->name = pstrdup(NameStr(att->attname));
 			rt->val = (Node *) cr;
 			rt->location = -1;
@@ -881,10 +625,8 @@ insert_property_records(Oid graphid, Oid ellabeloid, Oid pgerelid, const PropGra
 	{
 		proplist = properties->properties;
 
-		foreach(lc, proplist)
+		foreach_node(ResTarget, rt, proplist)
 		{
-			ResTarget  *rt = lfirst_node(ResTarget, lc);
-
 			if (!rt->name && !IsA(rt->val, ColumnRef))
 				ereport(ERROR,
 						errcode(ERRCODE_SYNTAX_ERROR),
@@ -893,17 +635,11 @@ insert_property_records(Oid graphid, Oid ellabeloid, Oid pgerelid, const PropGra
 		}
 	}
 
-	rel = table_open(pgerelid, AccessShareLock);
-
+	rel = table_open(relid, AccessShareLock);
 	pstate = make_parsestate(NULL);
-	nsitem = addRangeTableEntryForRelation(pstate,
-										   rel,
-										   AccessShareLock,
-										   NULL,
-										   false,
-										   true);
+	nsitem = addRangeTableEntryForRelation(pstate, rel, AccessShareLock,
+										   NULL, false, true);
 	addNSItemToQuery(pstate, nsitem, true, true, true);
-
 	table_close(rel, NoLock);
 
 	tp = transformTargetList(pstate, proplist, EXPR_KIND_PROPGRAPH_PROPERTY);
@@ -911,435 +647,401 @@ insert_property_records(Oid graphid, Oid ellabeloid, Oid pgerelid, const PropGra
 		resolveTargetListUnknowns(pstate, tp);
 	assign_expr_collations(pstate, (Node *) tp);
 
-	/*
-	 * When properties are derived from the table's attributes, names are
-	 * already unique. Reject duplicate property names within an explicit
-	 * PROPERTIES clause. Do this after transformTargetList() so that any
-	 * names derived by transformTargetList() are considered.
-	 */
-	if (!properties->all)
+	foreach_node(TargetEntry, te, tp)
 	{
-		List	   *seen = NIL;
+		PropertyGraphPropertyDef *pdef;
 
-		foreach_node(TargetEntry, te, tp)
+		/* Reject duplicate property names within an explicit PROPERTIES clause */
+		if (!properties->all)
 		{
-			String	   *name = makeString(te->resname);
+			foreach_node(PropertyGraphPropertyDef, existing, result)
+			{
+				if (strcmp(existing->propname, te->resname) == 0)
+					ereport(ERROR,
+							errcode(ERRCODE_DUPLICATE_OBJECT),
+							errmsg("property \"%s\" specified more than once", te->resname));
+			}
+		}
 
-			if (list_member(seen, name))
+		pdef = makeNode(PropertyGraphPropertyDef);
+		pdef->propname = pstrdup(te->resname);
+		pdef->expr = (Node *) te->expr;
+		result = lappend(result, pdef);
+	}
+
+	free_parsestate(pstate);
+	return result;
+}
+
+static List *
+build_element_labels(Oid relid, const char *aliasname, const List *raw_labels)
+{
+	List	   *labels = NIL;
+
+	foreach_node(PropGraphLabelAndProperties, lp, raw_labels)
+	{
+		const char *labelname = lp->label ? lp->label : aliasname;
+		PropertyGraphLabelDef *ldef;
+
+		foreach_node(PropertyGraphLabelDef, existing, labels)
+		{
+			if (strcmp(existing->labelname, labelname) == 0)
 				ereport(ERROR,
 						errcode(ERRCODE_DUPLICATE_OBJECT),
-						errmsg("property \"%s\" specified more than once", te->resname));
-			seen = lappend(seen, name);
+						errmsg("element \"%s\" already has label \"%s\"",
+							   aliasname, labelname));
 		}
+
+		ldef = makeNode(PropertyGraphLabelDef);
+		ldef->labelname = pstrdup(labelname);
+		ldef->properties = build_element_properties(relid, lp->properties);
+		labels = lappend(labels, ldef);
 	}
 
-	foreach_node(TargetEntry, te, tp)
-		insert_property_record(graphid, ellabeloid, pgerelid, te->resname, te->expr);
+	return labels;
 }
 
-/*
- * Insert records for a property into the pg_propgraph_property and
- * pg_propgraph_label_property catalogs, and register dependencies.
- */
-static void
-insert_property_record(Oid graphid, Oid ellabeloid, Oid pgerelid, const char *propname, const Expr *expr)
-{
-	Oid			propoid;
-	Oid			exprtypid = exprType((const Node *) expr);
-	int32		exprtypmod = exprTypmod((const Node *) expr);
-	Oid			exprcollation = exprCollation((const Node *) expr);
-
-	/*
-	 * Insert into pg_propgraph_property if not already existing.
-	 */
-	propoid = GetSysCacheOid2(PROPGRAPHPROPNAME, Anum_pg_propgraph_property_oid, ObjectIdGetDatum(graphid), CStringGetDatum(propname));
-	if (!OidIsValid(propoid))
-	{
-		Relation	rel;
-		NameData	propnamedata;
-		Datum		values[Natts_pg_propgraph_property] = {0};
-		bool		nulls[Natts_pg_propgraph_property] = {0};
-		HeapTuple	tup;
-		ObjectAddress myself;
-		ObjectAddress referenced;
-		AclResult	aclresult;
-
-		rel = table_open(PropgraphPropertyRelationId, RowExclusiveLock);
-
-		propoid = GetNewOidWithIndex(rel, PropgraphPropertyObjectIndexId, Anum_pg_propgraph_property_oid);
-		values[Anum_pg_propgraph_property_oid - 1] = ObjectIdGetDatum(propoid);
-		values[Anum_pg_propgraph_property_pgppgid - 1] = ObjectIdGetDatum(graphid);
-		namestrcpy(&propnamedata, propname);
-		values[Anum_pg_propgraph_property_pgpname - 1] = NameGetDatum(&propnamedata);
-		values[Anum_pg_propgraph_property_pgptypid - 1] = ObjectIdGetDatum(exprtypid);
-		values[Anum_pg_propgraph_property_pgptypmod - 1] = Int32GetDatum(exprtypmod);
-		values[Anum_pg_propgraph_property_pgpcollation - 1] = ObjectIdGetDatum(exprcollation);
-
-		tup = heap_form_tuple(RelationGetDescr(rel), values, nulls);
-		CatalogTupleInsert(rel, tup);
-		heap_freetuple(tup);
-
-		ObjectAddressSet(myself, PropgraphPropertyRelationId, propoid);
-
-		ObjectAddressSet(referenced, RelationRelationId, graphid);
-		recordDependencyOn(&myself, &referenced, DEPENDENCY_AUTO);
-		aclresult = object_aclcheck(TypeRelationId, exprtypid, GetUserId(), ACL_USAGE);
-		if (aclresult != ACLCHECK_OK)
-			aclcheck_error_type(aclresult, exprtypid);
-		ObjectAddressSet(referenced, TypeRelationId, exprtypid);
-		recordDependencyOn(&myself, &referenced, DEPENDENCY_NORMAL);
-		if (OidIsValid(exprcollation) && exprcollation != DEFAULT_COLLATION_OID)
-		{
-			ObjectAddressSet(referenced, CollationRelationId, exprcollation);
-			recordDependencyOn(&myself, &referenced, DEPENDENCY_NORMAL);
-		}
-
-		table_close(rel, NoLock);
-	}
-	else
-	{
-		HeapTuple	pgptup = SearchSysCache1(PROPGRAPHPROPOID, ObjectIdGetDatum(propoid));
-		Form_pg_propgraph_property pgpform = (Form_pg_propgraph_property) GETSTRUCT(pgptup);
-		Oid			proptypid = pgpform->pgptypid;
-		int32		proptypmod = pgpform->pgptypmod;
-		Oid			propcollation = pgpform->pgpcollation;
-
-		ReleaseSysCache(pgptup);
-
-		/*
-		 * Check that in the graph, all properties with the same name have the
-		 * same type (independent of which label they are on).  (See SQL/PGQ
-		 * subclause "Consistency check of a tabular property graph
-		 * descriptor".)
-		 */
-		if (proptypid != exprtypid || proptypmod != exprtypmod)
-		{
-			ereport(ERROR,
-					errcode(ERRCODE_SYNTAX_ERROR),
-					errmsg("property \"%s\" data type mismatch: %s vs. %s",
-						   propname, format_type_with_typemod(proptypid, proptypmod), format_type_with_typemod(exprtypid, exprtypmod)),
-					errdetail("In a property graph, a property of the same name has to have the same data type in each label."));
-		}
-
-		/* Similarly for collation */
-		if (propcollation != exprcollation)
-		{
-			ereport(ERROR,
-					errcode(ERRCODE_SYNTAX_ERROR),
-					errmsg("property \"%s\" collation mismatch: %s vs. %s",
-						   propname, get_collation_name(propcollation), get_collation_name(exprcollation)),
-					errdetail("In a property graph, a property of the same name has to have the same collation in each label."));
-		}
-	}
-
-	/*
-	 * Insert into pg_propgraph_label_property
-	 */
-	if (SearchSysCacheExists2(PROPGRAPHLABELPROP, ObjectIdGetDatum(ellabeloid),
-							  ObjectIdGetDatum(propoid)))
-		ereport(ERROR,
-				errcode(ERRCODE_DUPLICATE_OBJECT),
-				errmsg("property \"%s\" already exists", propname));
-	else
-	{
-		Relation	rel;
-		Datum		values[Natts_pg_propgraph_label_property] = {0};
-		bool		nulls[Natts_pg_propgraph_label_property] = {0};
-		Oid			plpoid;
-		HeapTuple	tup;
-		ObjectAddress myself;
-		ObjectAddress referenced;
-
-		rel = table_open(PropgraphLabelPropertyRelationId, RowExclusiveLock);
-
-		plpoid = GetNewOidWithIndex(rel, PropgraphLabelPropertyObjectIndexId, Anum_pg_propgraph_label_property_oid);
-		values[Anum_pg_propgraph_label_property_oid - 1] = ObjectIdGetDatum(plpoid);
-		values[Anum_pg_propgraph_label_property_plppropid - 1] = ObjectIdGetDatum(propoid);
-		values[Anum_pg_propgraph_label_property_plpellabelid - 1] = ObjectIdGetDatum(ellabeloid);
-		values[Anum_pg_propgraph_label_property_plpexpr - 1] = CStringGetTextDatum(nodeToString(expr));
-
-		tup = heap_form_tuple(RelationGetDescr(rel), values, nulls);
-		CatalogTupleInsert(rel, tup);
-		heap_freetuple(tup);
-
-		ObjectAddressSet(myself, PropgraphLabelPropertyRelationId, plpoid);
-
-		ObjectAddressSet(referenced, PropgraphPropertyRelationId, propoid);
-		recordDependencyOn(&myself, &referenced, DEPENDENCY_AUTO);
-
-		ObjectAddressSet(referenced, PropgraphElementLabelRelationId, ellabeloid);
-		recordDependencyOn(&myself, &referenced, DEPENDENCY_AUTO);
-
-		CheckUsageOnTypesInSingleRelExpr((Node *) expr, pgerelid, GetUserId());
-		recordDependencyOnSingleRelExpr(&myself, (Node *) copyObject(expr), pgerelid, DEPENDENCY_NORMAL, DEPENDENCY_NORMAL, false);
-
-		table_close(rel, NoLock);
-	}
-}
-
-/*
- * Check that for the given graph element, all properties with the same name
- * have the same expression for each label.  (See SQL/PGQ subclause "Creation
- * of an element table descriptor".)
+/* ================================================================
+ * Graph-wide SQL/PGQ consistency validation
  *
- * We check this after all the catalog records are already inserted.  This
- * makes it easier to share this code between CREATE PROPERTY GRAPH and ALTER
- * PROPERTY GRAPH.  We pass in the element OID so that ALTER PROPERTY GRAPH
- * only has to check the element it has just operated on.  CREATE PROPERTY
- * GRAPH checks all elements it has created.
+ * Enforces the three ISO/IEC 9075-16 tabular property graph descriptor
+ * consistency rules and rebuilds pgdef->properties:
+ *   1. Within a single element, properties of the same name across
+ *      different labels must have identical expressions.
+ *   2. Across the graph, all occurrences of the same label name must
+ *      have the exact same set of property names.
+ *   3. Across the graph, all properties of the same name must have
+ *      identical data type, typmod, and collation.
+ * ================================================================
  */
 static void
-check_element_properties(Oid peoid)
+validate_propgraph_def(PropertyGraphDef *pgdef)
 {
-	Relation	rel1;
-	ScanKeyData key1[1];
-	SysScanDesc scan1;
-	HeapTuple	tuple1;
-	List	   *propoids = NIL;
-	List	   *propexprs = NIL;
+	List	   *all_props = NIL;
+	List	   *seen_labels = NIL;
 
-	rel1 = table_open(PropgraphElementLabelRelationId, AccessShareLock);
-	ScanKeyInit(&key1[0],
-				Anum_pg_propgraph_element_label_pgelelid,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(peoid));
-
-	scan1 = systable_beginscan(rel1, PropgraphElementLabelElementLabelIndexId, true, NULL, 1, key1);
-	while (HeapTupleIsValid(tuple1 = systable_getnext(scan1)))
+	/* Rule 1 & Rule 3: per-element expression equality & graph-wide type consistency */
+	foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
 	{
-		Form_pg_propgraph_element_label ellabel = (Form_pg_propgraph_element_label) GETSTRUCT(tuple1);
-		Relation	rel2;
-		ScanKeyData key2[1];
-		SysScanDesc scan2;
-		HeapTuple	tuple2;
+		List	   *elem_props = NIL;
 
-		rel2 = table_open(PropgraphLabelPropertyRelationId, AccessShareLock);
-		ScanKeyInit(&key2[0],
-					Anum_pg_propgraph_label_property_plpellabelid,
-					BTEqualStrategyNumber, F_OIDEQ,
-					ObjectIdGetDatum(ellabel->oid));
-
-		scan2 = systable_beginscan(rel2, PropgraphLabelPropertyLabelPropIndexId, true, NULL, 1, key2);
-		while (HeapTupleIsValid(tuple2 = systable_getnext(scan2)))
+		foreach_node(PropertyGraphLabelDef, lbl, elem->labels)
 		{
-			Form_pg_propgraph_label_property lprop = (Form_pg_propgraph_label_property) GETSTRUCT(tuple2);
-			Oid			propoid;
-			Datum		datum;
-			bool		isnull;
-			char	   *propexpr;
-			ListCell   *lc1,
-					   *lc2;
-			bool		found;
-
-			propoid = lprop->plppropid;
-			datum = heap_getattr(tuple2, Anum_pg_propgraph_label_property_plpexpr, RelationGetDescr(rel2), &isnull);
-			Assert(!isnull);
-			propexpr = TextDatumGetCString(datum);
-
-			found = false;
-			forboth(lc1, propoids, lc2, propexprs)
+			foreach_node(PropertyGraphPropertyDef, prop, lbl->properties)
 			{
-				if (propoid == lfirst_oid(lc1))
+				Oid			exprtypid = exprType(prop->expr);
+				int32		exprtypmod = exprTypmod(prop->expr);
+				Oid			exprcoll = exprCollation(prop->expr);
+				AclResult	aclresult;
+				PropertyGraphPropInfo *gprop = NULL;
+				bool		seen_in_elem = false;
+
+				/* Rule 1: same property name on same element => identical expr */
+				foreach_node(PropertyGraphPropertyDef, ep, elem_props)
 				{
-					Node	   *na,
-							   *nb;
-
-					na = stringToNode(propexpr);
-					nb = stringToNode(lfirst(lc2));
-
-					found = true;
-
-					if (!equal(na, nb))
+					if (strcmp(ep->propname, prop->propname) == 0)
 					{
-						HeapTuple	tuple3;
-						Form_pg_propgraph_element elform;
-						List	   *dpcontext;
-						char	   *dpa,
-								   *dpb;
-
-						tuple3 = SearchSysCache1(PROPGRAPHELOID, ObjectIdGetDatum(peoid));
-						if (!tuple3)
-							elog(ERROR, "cache lookup failed for property graph element %u", peoid);
-						elform = (Form_pg_propgraph_element) GETSTRUCT(tuple3);
-						dpcontext = deparse_context_for(get_rel_name(elform->pgerelid), elform->pgerelid);
-
-						dpa = deparse_expression(na, dpcontext, false, false);
-						dpb = deparse_expression(nb, dpcontext, false, false);
-
-						/*
-						 * show in sorted order to keep output independent of
-						 * index order
-						 */
-						if (strcmp(dpa, dpb) > 0)
+						seen_in_elem = true;
+						if (!equal(ep->expr, prop->expr))
 						{
-							char	   *tmp;
+							List	   *dpctx = deparse_context_for(get_rel_name(elem->relid),
+																	elem->relid);
+							char	   *dpa = deparse_expression(ep->expr, dpctx, false, false);
+							char	   *dpb = deparse_expression(prop->expr, dpctx, false, false);
 
-							tmp = dpa;
-							dpa = dpb;
-							dpb = tmp;
+							if (strcmp(dpa, dpb) > 0)
+							{
+								char	   *tmp = dpa;
+
+								dpa = dpb;
+								dpb = tmp;
+							}
+							ereport(ERROR,
+									errcode(ERRCODE_SYNTAX_ERROR),
+									errmsg("element \"%s\" property \"%s\" expression mismatch: %s vs. %s",
+										   elem->alias, prop->propname, dpa, dpb),
+									errdetail("In a property graph element, a property of the same name has to have the same expression in each label."));
 						}
+						break;
+					}
+				}
+				if (!seen_in_elem)
+					elem_props = lappend(elem_props, prop);
 
+				/* Check type usage privileges on expression */
+				aclresult = object_aclcheck(TypeRelationId, exprtypid, GetUserId(), ACL_USAGE);
+				if (aclresult != ACLCHECK_OK)
+					aclcheck_error_type(aclresult, exprtypid);
+				CheckUsageOnTypesInSingleRelExpr(prop->expr, elem->relid, GetUserId());
+
+				/* Rule 3: graph-wide property type & collation consistency */
+				foreach_node(PropertyGraphPropInfo, pi, all_props)
+				{
+					if (strcmp(pi->propname, prop->propname) == 0)
+					{
+						gprop = pi;
+						break;
+					}
+				}
+				if (!gprop)
+				{
+					gprop = makeNode(PropertyGraphPropInfo);
+					gprop->propname = pstrdup(prop->propname);
+					gprop->typid = exprtypid;
+					gprop->typmod = exprtypmod;
+					gprop->collation = exprcoll;
+					all_props = lappend(all_props, gprop);
+				}
+				else
+				{
+					if (gprop->typid != exprtypid || gprop->typmod != exprtypmod)
 						ereport(ERROR,
 								errcode(ERRCODE_SYNTAX_ERROR),
-								errmsg("element \"%s\" property \"%s\" expression mismatch: %s vs. %s",
-									   NameStr(elform->pgealias), get_propgraph_property_name(propoid), dpa, dpb),
-								errdetail("In a property graph element, a property of the same name has to have the same expression in each label."));
+								errmsg("property \"%s\" data type mismatch: %s vs. %s",
+									   prop->propname,
+									   format_type_with_typemod(gprop->typid, gprop->typmod),
+									   format_type_with_typemod(exprtypid, exprtypmod)),
+								errdetail("In a property graph, a property of the same name has to have the same data type in each label."));
 
-						ReleaseSysCache(tuple3);
-					}
-
-					break;
+					if (gprop->collation != exprcoll)
+						ereport(ERROR,
+								errcode(ERRCODE_SYNTAX_ERROR),
+								errmsg("property \"%s\" collation mismatch: %s vs. %s",
+									   prop->propname,
+									   get_collation_name(gprop->collation),
+									   get_collation_name(exprcoll)),
+								errdetail("In a property graph, a property of the same name has to have the same collation in each label."));
 				}
 			}
 
-			if (!found)
+			/* Rule 2: same label name across elements => identical property name set */
 			{
-				propoids = lappend_oid(propoids, propoid);
-				propexprs = lappend(propexprs, propexpr);
+				PropertyGraphLabelDef *ref_lbl = NULL;
+
+				foreach_node(PropertyGraphLabelDef, sl, seen_labels)
+				{
+					if (strcmp(sl->labelname, lbl->labelname) == 0)
+					{
+						ref_lbl = sl;
+						break;
+					}
+				}
+				if (!ref_lbl)
+					seen_labels = lappend(seen_labels, lbl);
+				else
+				{
+					if (list_length(lbl->properties) != list_length(ref_lbl->properties))
+						ereport(ERROR,
+								errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+								errmsg("mismatching number of properties in definition of label \"%s\"",
+									   lbl->labelname));
+
+					foreach_node(PropertyGraphPropertyDef, lp, lbl->properties)
+					{
+						if (propgraph_label_find_property(ref_lbl, lp->propname) == NULL)
+							ereport(ERROR,
+									errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+									errmsg("mismatching property names in definition of label \"%s\"",
+										   lbl->labelname));
+					}
+				}
 			}
 		}
-		systable_endscan(scan2);
-		table_close(rel2, AccessShareLock);
 	}
 
-	systable_endscan(scan1);
-	table_close(rel1, AccessShareLock);
+	pgdef->properties = all_props;
 }
 
-/*
- * Check that for the given element label, all labels of the same name in the
- * graph have the same number and names of properties (independent of which
- * element they are on).  (See SQL/PGQ subclause "Consistency check of a
- * tabular property graph descriptor".)
- *
- * We check this after all the catalog records are already inserted.  This
- * makes it easier to share this code between CREATE PROPERTY GRAPH and ALTER
- * PROPERTY GRAPH.  We pass in the element label OID so that some variants of
- * ALTER PROPERTY GRAPH only have to check the element label it has just
- * operated on.  CREATE PROPERTY GRAPH and other ALTER PROPERTY GRAPH variants
- * check all labels.
+/* ================================================================
+ * Catalog storage & dependency tracking (pg_propgraph)
+ * ================================================================
  */
-static void
-check_element_label_properties(Oid ellabeloid)
+
+static Oid
+store_propgraph_def(Oid pgrelid, PropertyGraphDef *pgdef, bool is_update)
 {
 	Relation	rel;
-	SysScanDesc scan;
-	ScanKeyData key[1];
-	HeapTuple	tuple;
-	Oid			labelid = InvalidOid;
-	Oid			ref_ellabeloid = InvalidOid;
-	List	   *myprops,
-			   *refprops;
-	List	   *diff1,
-			   *diff2;
+	Datum		values[Natts_pg_propgraph] = {0};
+	bool		nulls[Natts_pg_propgraph] = {0};
+	char	   *defstr = nodeToString(pgdef);
+	Oid			pgdefOid;
 
-	rel = table_open(PropgraphElementLabelRelationId, AccessShareLock);
+	rel = table_open(PropgraphRelationId, RowExclusiveLock);
 
-	/*
-	 * Get element label info
-	 */
-	ScanKeyInit(&key[0],
-				Anum_pg_propgraph_element_label_oid,
-				BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(ellabeloid));
-	scan = systable_beginscan(rel, PropgraphElementLabelObjectIndexId, true, NULL, 1, key);
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	if (!is_update)
 	{
-		Form_pg_propgraph_element_label ellabel = (Form_pg_propgraph_element_label) GETSTRUCT(tuple);
+		HeapTuple	tup;
 
-		labelid = ellabel->pgellabelid;
+		pgdefOid = GetNewOidWithIndex(rel, PropgraphOidIndexId, Anum_pg_propgraph_oid);
+		values[Anum_pg_propgraph_oid - 1] = ObjectIdGetDatum(pgdefOid);
+		values[Anum_pg_propgraph_pgrelid - 1] = ObjectIdGetDatum(pgrelid);
+		values[Anum_pg_propgraph_pgdef - 1] = CStringGetTextDatum(defstr);
+
+		tup = heap_form_tuple(RelationGetDescr(rel), values, nulls);
+		CatalogTupleInsert(rel, tup);
+		heap_freetuple(tup);
 	}
-	systable_endscan(scan);
-	if (!labelid)
-		elog(ERROR, "element label %u not found", ellabeloid);
-
-	/*
-	 * Find a reference element label to fetch label properties.  The
-	 * reference element label has to have the same label OID as the one being
-	 * checked but a different element OID.
-	 */
-	ScanKeyInit(&key[0],
-				Anum_pg_propgraph_element_label_pgellabelid,
-				BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(labelid));
-	scan = systable_beginscan(rel, PropgraphElementLabelLabelIndexId, true, NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	else
 	{
-		Form_pg_propgraph_element_label otherellabel = (Form_pg_propgraph_element_label) GETSTRUCT(tuple);
+		HeapTuple	oldtup;
+		HeapTuple	newtup;
+		bool		replaces[Natts_pg_propgraph] = {0};
 
-		if (otherellabel->oid != ellabeloid)
-		{
-			ref_ellabeloid = otherellabel->oid;
-			break;
-		}
+		oldtup = SearchSysCache1(PROPGRAPHRELID, ObjectIdGetDatum(pgrelid));
+		if (!HeapTupleIsValid(oldtup))
+			elog(ERROR, "cache lookup failed for property graph %u", pgrelid);
+
+		pgdefOid = ((Form_pg_propgraph) GETSTRUCT(oldtup))->oid;
+		values[Anum_pg_propgraph_pgdef - 1] = CStringGetTextDatum(defstr);
+		replaces[Anum_pg_propgraph_pgdef - 1] = true;
+
+		newtup = heap_modify_tuple(oldtup, RelationGetDescr(rel),
+								   values, nulls, replaces);
+		CatalogTupleUpdate(rel, &newtup->t_self, newtup);
+		heap_freetuple(newtup);
+		ReleaseSysCache(oldtup);
 	}
-	systable_endscan(scan);
 
-	table_close(rel, AccessShareLock);
+	pfree(defstr);
+	table_close(rel, RowExclusiveLock);
 
-	/*
-	 * If there is no previous definition of this label, then we are done.
-	 */
-	if (!ref_ellabeloid)
-		return;
+	return pgdefOid;
+}
 
-	/*
-	 * Now check number and names.
-	 *
-	 * XXX We could provide more detail in the error messages, but that would
-	 * probably only be useful for some ALTER commands, because otherwise it's
-	 * not really clear which label definition is the wrong one, and so you'd
-	 * have to construct a rather verbose report to be of any use.  Let's keep
-	 * it simple for now.
-	 */
+static void
+add_attnum_list_deps(Oid relid, const List *attnums, ObjectAddresses *addrs)
+{
+	foreach_int(attnum, attnums)
+	{
+		ObjectAddress referenced;
 
-	myprops = get_element_label_property_names(ellabeloid);
-	refprops = get_element_label_property_names(ref_ellabeloid);
+		ObjectAddressSubSet(referenced, RelationRelationId, relid, attnum);
+		add_exact_object_address(&referenced, addrs);
+	}
+}
 
-	if (list_length(refprops) != list_length(myprops))
-		ereport(ERROR,
-				errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-				errmsg("mismatching number of properties in definition of label \"%s\"", get_propgraph_label_name(labelid)));
+static void
+add_oid_list_deps(Oid classid, const List *oids, ObjectAddresses *addrs)
+{
+	foreach_oid(oid, oids)
+	{
+		ObjectAddress referenced;
 
-	diff1 = list_difference(myprops, refprops);
-	diff2 = list_difference(refprops, myprops);
-
-	if (diff1 || diff2)
-		ereport(ERROR,
-				errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-				errmsg("mismatching property names in definition of label \"%s\"", get_propgraph_label_name(labelid)));
+		ObjectAddressSet(referenced, classid, oid);
+		add_exact_object_address(&referenced, addrs);
+	}
 }
 
 /*
- * As above, but check all labels of a graph.
+ * Record pg_depend entries for the serialized PropertyGraphDef, mirroring
+ * how pg_rewrite records dependencies for VIEWs:
+ *   - DEPENDENCY_INTERNAL from pg_propgraph -> pg_class(pgrelid)
+ *   - DEPENDENCY_NORMAL from pg_propgraph -> every element table, key column,
+ *     edge equality operator, property type/collation, and property expression.
  */
 static void
-check_all_labels_properties(Oid pgrelid)
+record_propgraph_dependencies(Oid pgdefOid, Oid pgrelid,
+							  const PropertyGraphDef *pgdef)
 {
-	foreach_oid(labeloid, get_graph_label_ids(pgrelid))
+	ObjectAddress myself;
+	ObjectAddress referenced;
+	ObjectAddresses *addrs;
+
+	ObjectAddressSet(myself, PropgraphRelationId, pgdefOid);
+	ObjectAddressSet(referenced, RelationRelationId, pgrelid);
+	recordDependencyOn(&myself, &referenced, DEPENDENCY_INTERNAL);
+
+	addrs = new_object_addresses();
+
+	foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
 	{
-		foreach_oid(ellabeloid, get_label_element_label_ids(labeloid))
+		ObjectAddressSet(referenced, RelationRelationId, elem->relid);
+		add_exact_object_address(&referenced, addrs);
+
+		add_attnum_list_deps(elem->relid, elem->key_attnums, addrs);
+
+		if (elem->kind == PGEKIND_EDGE)
 		{
-			check_element_label_properties(ellabeloid);
+			PropertyGraphElementDef *src = propgraph_find_element(pgdef, elem->src_vertex);
+			PropertyGraphElementDef *dst = propgraph_find_element(pgdef, elem->dest_vertex);
+
+			add_attnum_list_deps(elem->relid, elem->src_key_attnums, addrs);
+			add_attnum_list_deps(src->relid, elem->src_ref_attnums, addrs);
+			add_oid_list_deps(OperatorRelationId, elem->src_eqops, addrs);
+
+			add_attnum_list_deps(elem->relid, elem->dest_key_attnums, addrs);
+			add_attnum_list_deps(dst->relid, elem->dest_ref_attnums, addrs);
+			add_oid_list_deps(OperatorRelationId, elem->dest_eqops, addrs);
+		}
+
+		foreach_node(PropertyGraphLabelDef, lbl, elem->labels)
+		{
+			foreach_node(PropertyGraphPropertyDef, prop, lbl->properties)
+			{
+				recordDependencyOnSingleRelExpr(&myself,
+												(Node *) copyObject(prop->expr),
+												elem->relid,
+												DEPENDENCY_NORMAL,
+												DEPENDENCY_NORMAL,
+												false);
+			}
 		}
 	}
+
+	foreach_node(PropertyGraphPropInfo, pi, pgdef->properties)
+	{
+		ObjectAddressSet(referenced, TypeRelationId, pi->typid);
+		add_exact_object_address(&referenced, addrs);
+
+		if (OidIsValid(pi->collation) && pi->collation != DEFAULT_COLLATION_OID)
+		{
+			ObjectAddressSet(referenced, CollationRelationId, pi->collation);
+			add_exact_object_address(&referenced, addrs);
+		}
+	}
+
+	record_object_address_dependencies(&myself, addrs, DEPENDENCY_NORMAL);
+	free_object_addresses(addrs);
 }
 
-/*
+/* ================================================================
  * ALTER PROPERTY GRAPH
+ * ================================================================
  */
+
+static PropertyGraphElementDef *
+find_element_checked(ParseState *pstate, Oid pgrelid,
+					 const PropertyGraphDef *pgdef,
+					 const char *alias, char expected_kind)
+{
+	PropertyGraphElementDef *elem = propgraph_find_element(pgdef, alias);
+
+	if (!elem)
+		ereport(ERROR,
+				errcode(ERRCODE_UNDEFINED_OBJECT),
+				errmsg("property graph \"%s\" has no element \"%s\"",
+					   get_rel_name(pgrelid), alias),
+				parser_errposition(pstate, -1));
+
+	if (elem->kind != expected_kind)
+		ereport(ERROR,
+				errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				errmsg("element \"%s\" of property graph \"%s\" is not a %s",
+					   alias, get_rel_name(pgrelid),
+					   expected_kind == PGEKIND_VERTEX ? "vertex" : "edge"),
+				parser_errposition(pstate, -1));
+
+	return elem;
+}
+
 ObjectAddress
 AlterPropGraph(ParseState *pstate, const AlterPropGraphStmt *stmt)
 {
 	Oid			pgrelid;
-	ListCell   *lc;
+	Oid			pgdefOid;
 	ObjectAddress pgaddress;
+	PropertyGraphDef *pgdef;
 
-	/*
-	 * ShareRowExclusiveLock is required because this command runs some
-	 * graph-wide consistency checks that wouldn't work if more than one ALTER
-	 * PROPERTY GRAPH could operate on the same graph at once.
-	 */
 	pgrelid = RangeVarGetRelidExtended(stmt->pgname,
 									   ShareRowExclusiveLock,
 									   stmt->missing_ok ? RVR_MISSING_OK : 0,
@@ -1354,606 +1056,448 @@ AlterPropGraph(ParseState *pstate, const AlterPropGraphStmt *stmt)
 	}
 
 	ObjectAddressSet(pgaddress, RelationRelationId, pgrelid);
+	pgdef = get_propgraph_def(pgrelid);
 
-	foreach(lc, stmt->add_vertex_tables)
+	foreach_node(PropGraphVertex, vertex, stmt->add_vertex_tables)
 	{
-		PropGraphVertex *vertex = lfirst_node(PropGraphVertex, lc);
-		struct element_info *vinfo;
-		Relation	rel;
-		Oid			peoid;
+		char		pers = RELPERSISTENCE_PERMANENT;
+		PropertyGraphElementDef *velem;
 
-		vinfo = palloc0_object(struct element_info);
-		vinfo->kind = PGEKIND_VERTEX;
-
-		vinfo->relid = RangeVarGetRelidExtended(vertex->vtable, AccessShareLock, 0, RangeVarCallbackOwnsRelation, NULL);
-
-		rel = table_open(vinfo->relid, NoLock);
-
-		if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP && get_rel_persistence(pgrelid) != RELPERSISTENCE_TEMP)
+		velem = build_vertex_element_def(pstate, vertex, &pers);
+		if (pers == RELPERSISTENCE_TEMP && get_rel_persistence(pgrelid) != RELPERSISTENCE_TEMP)
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 					 errmsg("cannot add temporary element table to non-temporary property graph"),
-					 errdetail("Table \"%s\" is a temporary table.", get_rel_name(vinfo->relid)),
+					 errdetail("Table \"%s\" is a temporary table.", get_rel_name(velem->relid)),
 					 parser_errposition(pstate, vertex->vtable->location)));
 
-		if (vertex->vtable->alias)
-			vinfo->aliasname = vertex->vtable->alias->aliasname;
-		else
-			vinfo->aliasname = vertex->vtable->relname;
-
-		vinfo->key = propgraph_element_get_key(pstate, vertex->vkey, rel, vinfo->aliasname, vertex->location);
-
-		vinfo->labels = vertex->labels;
-
-		table_close(rel, NoLock);
-
-		if (SearchSysCacheExists2(PROPGRAPHELALIAS,
-								  ObjectIdGetDatum(pgrelid),
-								  CStringGetDatum(vinfo->aliasname)))
+		if (propgraph_find_element(pgdef, velem->alias) != NULL)
 			ereport(ERROR,
-					errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-					errmsg("alias \"%s\" already exists in property graph \"%s\"",
-						   vinfo->aliasname, stmt->pgname->relname),
-					parser_errposition(pstate, vertex->vtable->location));
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("alias \"%s\" already exists in property graph \"%s\"",
+							velem->alias, stmt->pgname->relname),
+					 parser_errposition(pstate, vertex->vtable->location)));
 
-		peoid = insert_element_record(pgaddress, vinfo);
-
-		CommandCounterIncrement();
-		check_element_properties(peoid);
-		check_all_labels_properties(pgrelid);
+		pgdef->elements = lappend(pgdef->elements, velem);
 	}
 
-	foreach(lc, stmt->add_edge_tables)
+	foreach_node(PropGraphEdge, edge, stmt->add_edge_tables)
 	{
-		PropGraphEdge *edge = lfirst_node(PropGraphEdge, lc);
-		struct element_info *einfo;
-		Relation	rel;
-		Relation	srcrel;
-		Relation	destrel;
-		Oid			peoid;
+		char		pers = RELPERSISTENCE_PERMANENT;
+		PropertyGraphElementDef *eelem;
 
-		einfo = palloc0_object(struct element_info);
-		einfo->kind = PGEKIND_EDGE;
-
-		einfo->relid = RangeVarGetRelidExtended(edge->etable, AccessShareLock, 0, RangeVarCallbackOwnsRelation, NULL);
-
-		rel = table_open(einfo->relid, NoLock);
-
-		if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP && get_rel_persistence(pgrelid) != RELPERSISTENCE_TEMP)
+		eelem = build_edge_element_def(pstate, edge, pgdef, &pers);
+		if (pers == RELPERSISTENCE_TEMP && get_rel_persistence(pgrelid) != RELPERSISTENCE_TEMP)
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 					 errmsg("cannot add temporary element table to non-temporary property graph"),
-					 errdetail("Table \"%s\" is a temporary table.", get_rel_name(einfo->relid)),
+					 errdetail("Table \"%s\" is a temporary table.", get_rel_name(eelem->relid)),
 					 parser_errposition(pstate, edge->etable->location)));
 
-		if (edge->etable->alias)
-			einfo->aliasname = edge->etable->alias->aliasname;
-		else
-			einfo->aliasname = edge->etable->relname;
-
-		einfo->key = propgraph_element_get_key(pstate, edge->ekey, rel, einfo->aliasname, edge->location);
-
-		einfo->srcvertexid = get_vertex_oid(pstate, pgrelid, edge->esrcvertex, edge->location);
-		einfo->destvertexid = get_vertex_oid(pstate, pgrelid, edge->edestvertex, edge->location);
-
-		einfo->srcrelid = get_element_relid(einfo->srcvertexid);
-		einfo->destrelid = get_element_relid(einfo->destvertexid);
-
-		srcrel = table_open(einfo->srcrelid, AccessShareLock);
-		destrel = table_open(einfo->destrelid, AccessShareLock);
-
-		propgraph_edge_get_ref_keys(pstate, edge->esrckey, edge->esrcvertexcols, rel, srcrel,
-									einfo->aliasname, edge->location, "SOURCE",
-									&einfo->srckey, &einfo->srcref, &einfo->srceqop);
-		propgraph_edge_get_ref_keys(pstate, edge->edestkey, edge->edestvertexcols, rel, destrel,
-									einfo->aliasname, edge->location, "DESTINATION",
-									&einfo->destkey, &einfo->destref, &einfo->desteqop);
-
-		einfo->labels = edge->labels;
-
-		table_close(destrel, NoLock);
-		table_close(srcrel, NoLock);
-
-		table_close(rel, NoLock);
-
-		if (SearchSysCacheExists2(PROPGRAPHELALIAS,
-								  ObjectIdGetDatum(pgrelid),
-								  CStringGetDatum(einfo->aliasname)))
+		if (propgraph_find_element(pgdef, eelem->alias) != NULL)
 			ereport(ERROR,
-					errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-					errmsg("alias \"%s\" already exists in property graph \"%s\"",
-						   einfo->aliasname, stmt->pgname->relname),
-					parser_errposition(pstate, edge->etable->location));
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("alias \"%s\" already exists in property graph \"%s\"",
+							eelem->alias, stmt->pgname->relname),
+					 parser_errposition(pstate, edge->etable->location)));
 
-		peoid = insert_element_record(pgaddress, einfo);
-
-		CommandCounterIncrement();
-		check_element_properties(peoid);
-		check_all_labels_properties(pgrelid);
+		pgdef->elements = lappend(pgdef->elements, eelem);
 	}
 
-	foreach(lc, stmt->drop_vertex_tables)
+	foreach_node(String, vname, stmt->drop_vertex_tables)
 	{
-		char	   *alias = strVal(lfirst(lc));
-		Oid			peoid;
-		ObjectAddress obj;
+		char	   *alias = strVal(vname);
+		PropertyGraphElementDef *velem;
+		List	   *dep_edges = NIL;
 
-		peoid = get_vertex_oid(pstate, pgrelid, alias, -1);
-		ObjectAddressSet(obj, PropgraphElementRelationId, peoid);
-		performDeletion(&obj, stmt->drop_behavior, 0);
-	}
+		velem = find_element_checked(pstate, pgrelid, pgdef, alias, PGEKIND_VERTEX);
 
-	foreach(lc, stmt->drop_edge_tables)
-	{
-		char	   *alias = strVal(lfirst(lc));
-		Oid			peoid;
-		ObjectAddress obj;
-
-		peoid = get_edge_oid(pstate, pgrelid, alias, -1);
-		ObjectAddressSet(obj, PropgraphElementRelationId, peoid);
-		performDeletion(&obj, stmt->drop_behavior, 0);
-	}
-
-	/* Remove any orphaned pg_propgraph_label entries */
-	if (stmt->drop_vertex_tables || stmt->drop_edge_tables)
-	{
-		foreach_oid(labeloid, get_graph_label_ids(pgrelid))
+		foreach_node(PropertyGraphElementDef, e, pgdef->elements)
 		{
-			if (!get_label_element_label_ids(labeloid))
-			{
-				ObjectAddress obj;
+			if (e->kind == PGEKIND_EDGE &&
+				(strcmp(e->src_vertex, alias) == 0 ||
+				 strcmp(e->dest_vertex, alias) == 0))
+				dep_edges = lappend(dep_edges, e);
+		}
 
-				ObjectAddressSet(obj, PropgraphLabelRelationId, labeloid);
-				performDeletion(&obj, stmt->drop_behavior, 0);
+		if (dep_edges != NIL)
+		{
+			if (stmt->drop_behavior == DROP_RESTRICT)
+			{
+				PropertyGraphElementDef *first_edge = linitial_node(PropertyGraphElementDef, dep_edges);
+
+				ereport(ERROR,
+						(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+						 errmsg("cannot drop vertex table \"%s\" because other objects depend on it",
+								alias),
+						 errdetail("edge table \"%s\" of property graph \"%s\" depends on vertex table \"%s\"",
+								   first_edge->alias, get_rel_name(pgrelid), alias),
+						 errhint("Use DROP ... CASCADE to drop the dependent objects too.")));
+			}
+			foreach_node(PropertyGraphElementDef, e, dep_edges)
+			{
+				ereport(NOTICE,
+						(errmsg("drop cascades to edge table \"%s\" of property graph \"%s\"",
+								e->alias, get_rel_name(pgrelid))));
+				pgdef->elements = list_delete_ptr(pgdef->elements, e);
 			}
 		}
+
+		pgdef->elements = list_delete_ptr(pgdef->elements, velem);
 	}
 
-	foreach(lc, stmt->add_labels)
+	foreach_node(String, ename, stmt->drop_edge_tables)
 	{
-		PropGraphLabelAndProperties *lp = lfirst_node(PropGraphLabelAndProperties, lc);
-		Oid			peoid;
-		Oid			pgerelid;
-		Oid			ellabeloid;
+		PropertyGraphElementDef *eelem;
+
+		eelem = find_element_checked(pstate, pgrelid, pgdef, strVal(ename), PGEKIND_EDGE);
+		pgdef->elements = list_delete_ptr(pgdef->elements, eelem);
+	}
+
+	foreach_node(PropGraphLabelAndProperties, lp, stmt->add_labels)
+	{
+		char		ekind = (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX)
+			? PGEKIND_VERTEX : PGEKIND_EDGE;
+		PropertyGraphElementDef *elem;
+		PropertyGraphLabelDef *ldef;
 
 		Assert(lp->label);
+		elem = find_element_checked(pstate, pgrelid, pgdef, stmt->element_alias, ekind);
 
-		if (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX)
-			peoid = get_vertex_oid(pstate, pgrelid, stmt->element_alias, -1);
-		else
-			peoid = get_edge_oid(pstate, pgrelid, stmt->element_alias, -1);
+		if (propgraph_elem_find_label(elem, lp->label) != NULL)
+			ereport(ERROR,
+					errcode(ERRCODE_DUPLICATE_OBJECT),
+					errmsg("element \"%s\" already has label \"%s\"",
+						   elem->alias, lp->label));
 
-		pgerelid = get_element_relid(peoid);
-
-		ellabeloid = insert_label_record(pgrelid, peoid, lp->label);
-		insert_property_records(pgrelid, ellabeloid, pgerelid, lp->properties);
-
-		CommandCounterIncrement();
-		check_element_properties(peoid);
-		check_element_label_properties(ellabeloid);
+		ldef = makeNode(PropertyGraphLabelDef);
+		ldef->labelname = pstrdup(lp->label);
+		ldef->properties = build_element_properties(elem->relid, lp->properties);
+		elem->labels = lappend(elem->labels, ldef);
 	}
 
 	if (stmt->drop_label)
 	{
-		Oid			peoid;
-		Oid			labeloid;
-		Oid			ellabeloid = InvalidOid;
-		ObjectAddress obj;
-		Relation	ellabelrel;
-		SysScanDesc ellabelscan;
-		ScanKeyData ellabelkey[1];
-		int			nlabels;
-		HeapTuple	tuple;
+		char		ekind = (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX)
+			? PGEKIND_VERTEX : PGEKIND_EDGE;
+		PropertyGraphElementDef *elem;
+		PropertyGraphLabelDef *ldef;
 
-		if (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX)
-			peoid = get_vertex_oid(pstate, pgrelid, stmt->element_alias, -1);
-		else
-			peoid = get_edge_oid(pstate, pgrelid, stmt->element_alias, -1);
-
-		labeloid = GetSysCacheOid2(PROPGRAPHLABELNAME,
-								   Anum_pg_propgraph_label_oid,
-								   ObjectIdGetDatum(pgrelid),
-								   CStringGetDatum(stmt->drop_label));
-		if (!labeloid)
+		elem = find_element_checked(pstate, pgrelid, pgdef, stmt->element_alias, ekind);
+		ldef = propgraph_elem_find_label(elem, stmt->drop_label);
+		if (!ldef)
 			ereport(ERROR,
 					errcode(ERRCODE_UNDEFINED_OBJECT),
 					errmsg("property graph \"%s\" element \"%s\" has no label \"%s\"",
 						   get_rel_name(pgrelid), stmt->element_alias, stmt->drop_label),
 					parser_errposition(pstate, -1));
 
-		/*
-		 * Is the given label associated with the element?  Is this the only
-		 * label associated with the element?  Scan the
-		 * pg_propgraph_element_label table to find answers to these
-		 * questions.  Stop scanning when we know both answers.
-		 */
-		ellabelrel = table_open(PropgraphElementLabelRelationId, AccessShareLock);
-		ScanKeyInit(&ellabelkey[0],
-					Anum_pg_propgraph_element_label_pgelelid,
-					BTEqualStrategyNumber, F_OIDEQ,
-					ObjectIdGetDatum(peoid));
-		ellabelscan = systable_beginscan(ellabelrel, PropgraphElementLabelElementLabelIndexId,
-										 true, NULL, 1, ellabelkey);
-		nlabels = 0;
-		while (HeapTupleIsValid(tuple = systable_getnext(ellabelscan)))
-		{
-			Form_pg_propgraph_element_label ellabelform = (Form_pg_propgraph_element_label) GETSTRUCT(tuple);
-
-			nlabels++;
-
-			if (ellabelform->pgellabelid == labeloid)
-				ellabeloid = ellabelform->oid;
-
-			if (nlabels > 1 && ellabeloid)
-				break;
-		}
-		systable_endscan(ellabelscan);
-		table_close(ellabelrel, AccessShareLock);
-
-		if (!ellabeloid)
-			ereport(ERROR,
-					errcode(ERRCODE_UNDEFINED_OBJECT),
-					errmsg("property graph \"%s\" element \"%s\" has no label \"%s\"",
-						   get_rel_name(pgrelid), stmt->element_alias, stmt->drop_label),
-					parser_errposition(pstate, -1));
-
-		/*
-		 * Prevent dropping the last label from an element. Every element must
-		 * have at least one label associated with it.
-		 */
-		if (nlabels == 1)
+		if (list_length(elem->labels) == 1)
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					 errmsg("cannot drop the last label from element \"%s\"",
 							stmt->element_alias),
 					 errhint("Every element must have at least one label.")));
 
-		ObjectAddressSet(obj, PropgraphElementLabelRelationId, ellabeloid);
-		performDeletion(&obj, stmt->drop_behavior, 0);
-
-		/* Remove any orphaned pg_propgraph_label entries */
-		if (!get_label_element_label_ids(labeloid))
-		{
-			ObjectAddressSet(obj, PropgraphLabelRelationId, labeloid);
-			performDeletion(&obj, stmt->drop_behavior, 0);
-		}
+		elem->labels = list_delete_ptr(elem->labels, ldef);
 	}
 
 	if (stmt->add_properties)
 	{
-		Oid			peoid;
-		Oid			pgerelid;
-		Oid			labeloid;
-		Oid			ellabeloid = InvalidOid;
+		char		ekind = (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX)
+			? PGEKIND_VERTEX : PGEKIND_EDGE;
+		PropertyGraphElementDef *elem;
+		PropertyGraphLabelDef *ldef;
+		List	   *new_props;
 
-		if (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX)
-			peoid = get_vertex_oid(pstate, pgrelid, stmt->element_alias, -1);
-		else
-			peoid = get_edge_oid(pstate, pgrelid, stmt->element_alias, -1);
-
-		labeloid = GetSysCacheOid2(PROPGRAPHLABELNAME,
-								   Anum_pg_propgraph_label_oid,
-								   ObjectIdGetDatum(pgrelid),
-								   CStringGetDatum(stmt->alter_label));
-		if (labeloid)
-			ellabeloid = GetSysCacheOid2(PROPGRAPHELEMENTLABELELEMENTLABEL,
-										 Anum_pg_propgraph_element_label_oid,
-										 ObjectIdGetDatum(peoid),
-										 ObjectIdGetDatum(labeloid));
-		if (!ellabeloid)
+		elem = find_element_checked(pstate, pgrelid, pgdef, stmt->element_alias, ekind);
+		ldef = propgraph_elem_find_label(elem, stmt->alter_label);
+		if (!ldef)
 			ereport(ERROR,
 					errcode(ERRCODE_UNDEFINED_OBJECT),
 					errmsg("property graph \"%s\" element \"%s\" has no label \"%s\"",
 						   get_rel_name(pgrelid), stmt->element_alias, stmt->alter_label),
 					parser_errposition(pstate, -1));
 
-		pgerelid = get_element_relid(peoid);
-
-		insert_property_records(pgrelid, ellabeloid, pgerelid, stmt->add_properties);
-
-		CommandCounterIncrement();
-		check_element_properties(peoid);
-		check_element_label_properties(ellabeloid);
+		new_props = build_element_properties(elem->relid, stmt->add_properties);
+		foreach_node(PropertyGraphPropertyDef, np, new_props)
+		{
+			if (propgraph_label_find_property(ldef, np->propname) != NULL)
+				ereport(ERROR,
+						errcode(ERRCODE_DUPLICATE_OBJECT),
+						errmsg("property \"%s\" already exists", np->propname));
+			ldef->properties = lappend(ldef->properties, np);
+		}
 	}
 
 	if (stmt->drop_properties)
 	{
-		Oid			peoid;
-		Oid			labeloid;
-		Oid			ellabeloid = InvalidOid;
-		ObjectAddress obj;
+		char		ekind = (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX)
+			? PGEKIND_VERTEX : PGEKIND_EDGE;
+		PropertyGraphElementDef *elem;
+		PropertyGraphLabelDef *ldef;
 
-		if (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX)
-			peoid = get_vertex_oid(pstate, pgrelid, stmt->element_alias, -1);
-		else
-			peoid = get_edge_oid(pstate, pgrelid, stmt->element_alias, -1);
-
-		labeloid = GetSysCacheOid2(PROPGRAPHLABELNAME,
-								   Anum_pg_propgraph_label_oid,
-								   ObjectIdGetDatum(pgrelid),
-								   CStringGetDatum(stmt->alter_label));
-		if (labeloid)
-			ellabeloid = GetSysCacheOid2(PROPGRAPHELEMENTLABELELEMENTLABEL,
-										 Anum_pg_propgraph_element_label_oid,
-										 ObjectIdGetDatum(peoid),
-										 ObjectIdGetDatum(labeloid));
-
-		if (!ellabeloid)
+		elem = find_element_checked(pstate, pgrelid, pgdef, stmt->element_alias, ekind);
+		ldef = propgraph_elem_find_label(elem, stmt->alter_label);
+		if (!ldef)
 			ereport(ERROR,
 					errcode(ERRCODE_UNDEFINED_OBJECT),
 					errmsg("property graph \"%s\" element \"%s\" has no label \"%s\"",
 						   get_rel_name(pgrelid), stmt->element_alias, stmt->alter_label),
 					parser_errposition(pstate, -1));
 
-		foreach(lc, stmt->drop_properties)
+		foreach_node(String, pname, stmt->drop_properties)
 		{
-			char	   *propname = strVal(lfirst(lc));
-			Oid			propoid;
-			Oid			plpoid = InvalidOid;
+			char	   *propname = strVal(pname);
+			PropertyGraphPropertyDef *pdef = propgraph_label_find_property(ldef, propname);
 
-			propoid = GetSysCacheOid2(PROPGRAPHPROPNAME,
-									  Anum_pg_propgraph_property_oid,
-									  ObjectIdGetDatum(pgrelid),
-									  CStringGetDatum(propname));
-			if (propoid)
-				plpoid = GetSysCacheOid2(PROPGRAPHLABELPROP,
-										 Anum_pg_propgraph_label_property_oid,
-										 ObjectIdGetDatum(ellabeloid),
-										 ObjectIdGetDatum(propoid));
-			if (!plpoid)
+			if (!pdef)
 				ereport(ERROR,
 						errcode(ERRCODE_UNDEFINED_OBJECT),
 						errmsg("property graph \"%s\" element \"%s\" label \"%s\" has no property \"%s\"",
-							   get_rel_name(pgrelid), stmt->element_alias, stmt->alter_label, propname),
+							   get_rel_name(pgrelid), stmt->element_alias,
+							   stmt->alter_label, propname),
 						parser_errposition(pstate, -1));
 
-			ObjectAddressSet(obj, PropgraphLabelPropertyRelationId, plpoid);
-			performDeletion(&obj, stmt->drop_behavior, 0);
-		}
-
-		check_element_label_properties(ellabeloid);
-	}
-
-	/* Remove any orphaned pg_propgraph_property entries */
-	if (stmt->drop_properties || stmt->drop_vertex_tables || stmt->drop_edge_tables || stmt->drop_label)
-	{
-		foreach_oid(propoid, get_graph_property_ids(pgrelid))
-		{
-			Relation	rel;
-			SysScanDesc scan;
-			ScanKeyData key[1];
-
-			rel = table_open(PropgraphLabelPropertyRelationId, RowShareLock);
-			ScanKeyInit(&key[0],
-						Anum_pg_propgraph_label_property_plppropid,
-						BTEqualStrategyNumber, F_OIDEQ,
-						ObjectIdGetDatum(propoid));
-			/* XXX no suitable index */
-			scan = systable_beginscan(rel, InvalidOid, true, NULL, 1, key);
-			if (!systable_getnext(scan))
-			{
-				ObjectAddress obj;
-
-				ObjectAddressSet(obj, PropgraphPropertyRelationId, propoid);
-				performDeletion(&obj, stmt->drop_behavior, 0);
-			}
-
-			systable_endscan(scan);
-			table_close(rel, RowShareLock);
+			ldef->properties = list_delete_ptr(ldef->properties, pdef);
 		}
 	}
+
+	validate_propgraph_def(pgdef);
 
 	/*
-	 * Invalidate relcache entry of the property graph so that the queries in
-	 * the cached plans referencing the property graph will be rewritten
-	 * considering changes to the property graph.
+	 * If labels, properties, or elements were dropped, ensure no dependent
+	 * view's GRAPH_TABLE clause references a label or property that no longer
+	 * exists in the altered property graph.
 	 */
+	if (stmt->drop_label || stmt->drop_properties ||
+		stmt->drop_vertex_tables || stmt->drop_edge_tables)
+	{
+		Relation	depRel = table_open(DependRelationId, AccessShareLock);
+		ScanKeyData key[2];
+		SysScanDesc scan;
+		HeapTuple	deptup;
+
+		ScanKeyInit(&key[0], Anum_pg_depend_refclassid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(RelationRelationId));
+		ScanKeyInit(&key[1], Anum_pg_depend_refobjid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(pgrelid));
+		scan = systable_beginscan(depRel, DependReferenceIndexId, true, NULL, 2, key);
+		while (HeapTupleIsValid(deptup = systable_getnext(scan)))
+		{
+			Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(deptup);
+			Relation	rewRel;
+			HeapTuple	rewtup;
+			Datum		actDatum;
+			bool		isnull;
+			Node	   *action;
+			Oid			viewOid;
+
+			if (dep->classid != RewriteRelationId)
+				continue;
+
+			rewRel = table_open(RewriteRelationId, AccessShareLock);
+			rewtup = get_catalog_object_by_oid(rewRel, Anum_pg_rewrite_oid, dep->objid);
+			if (!HeapTupleIsValid(rewtup))
+			{
+				table_close(rewRel, AccessShareLock);
+				continue;
+			}
+			viewOid = ((Form_pg_rewrite) GETSTRUCT(rewtup))->ev_class;
+			actDatum = heap_getattr(rewtup, Anum_pg_rewrite_ev_action,
+									RelationGetDescr(rewRel), &isnull);
+			action = isnull ? NULL : stringToNode(TextDatumGetCString(actDatum));
+			table_close(rewRel, AccessShareLock);
+
+			if (action)
+			{
+				/* Check if any GraphLabelRef or GraphPropertyRef was removed */
+				List	   *queries = IsA(action, List) ? (List *) action : list_make1(action);
+
+				foreach_node(Query, q, queries)
+				{
+					foreach_node(RangeTblEntry, rte, q->rtable)
+					{
+						if (rte->rtekind != RTE_GRAPH_TABLE || rte->relid != pgrelid)
+							continue;
+
+						if (stmt->drop_label && !propgraph_has_label(pgdef, stmt->drop_label))
+							ereport(ERROR,
+									(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+									 errmsg("cannot drop label %s of property graph %s because other objects depend on it",
+											stmt->drop_label, get_rel_name(pgrelid)),
+									 errdetail("view %s depends on property graph %s",
+											   get_rel_name(viewOid), get_rel_name(pgrelid))));
+
+						foreach_node(String, pname, stmt->drop_properties)
+						{
+							if (!propgraph_find_property(pgdef, strVal(pname)))
+								ereport(ERROR,
+										(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+										 errmsg("cannot drop property %s of property graph %s because other objects depend on it",
+												strVal(pname), get_rel_name(pgrelid)),
+										 errdetail("view %s depends on property graph %s",
+												   get_rel_name(viewOid), get_rel_name(pgrelid))));
+						}
+					}
+				}
+			}
+		}
+		systable_endscan(scan);
+		table_close(depRel, AccessShareLock);
+	}
+
+	pgdefOid = store_propgraph_def(pgrelid, pgdef, true);
+	deleteDependencyRecordsFor(PropgraphRelationId, pgdefOid, false);
+	record_propgraph_dependencies(pgdefOid, pgrelid, pgdef);
+
+	CommandCounterIncrement();
+
 	CacheInvalidateRelcacheByRelid(pgrelid);
 
 	return pgaddress;
 }
 
-/*
- * Get OID of vertex from graph OID and element alias.  Element must be a
- * vertex, otherwise error.
+/* ================================================================
+ * SQL introspection SRFs (backing information_schema & psql \d)
+ * ================================================================
  */
-static Oid
-get_vertex_oid(ParseState *pstate, Oid pgrelid, const char *alias, int location)
+
+static ArrayType *
+int_list_to_int2_array(const List *list)
 {
-	HeapTuple	tuple;
-	Oid			peoid;
+	int			n = list_length(list);
+	Datum	   *datums = palloc_array(Datum, Max(1, n));
+	int			i = 0;
 
-	tuple = SearchSysCache2(PROPGRAPHELALIAS, ObjectIdGetDatum(pgrelid), CStringGetDatum(alias));
-	if (!tuple)
-		ereport(ERROR,
-				errcode(ERRCODE_UNDEFINED_OBJECT),
-				errmsg("property graph \"%s\" has no element with alias \"%s\"",
-					   get_rel_name(pgrelid), alias),
-				parser_errposition(pstate, location));
+	foreach_int(v, list)
+		datums[i++] = Int16GetDatum((int16) v);
 
-	if (((Form_pg_propgraph_element) GETSTRUCT(tuple))->pgekind != PGEKIND_VERTEX)
-		ereport(ERROR,
-				errcode(ERRCODE_SYNTAX_ERROR),
-				errmsg("element \"%s\" of property graph \"%s\" is not a vertex",
-					   alias, get_rel_name(pgrelid)),
-				parser_errposition(pstate, location));
-
-	peoid = ((Form_pg_propgraph_element) GETSTRUCT(tuple))->oid;
-
-	ReleaseSysCache(tuple);
-
-	return peoid;
+	return construct_array_builtin(datums, n, INT2OID);
 }
 
-/*
- * Get OID of edge from graph OID and element alias.  Element must be an edge,
- * otherwise error.
- */
-static Oid
-get_edge_oid(ParseState *pstate, Oid pgrelid, const char *alias, int location)
+Datum
+pg_get_propgraph_elements(PG_FUNCTION_ARGS)
 {
-	HeapTuple	tuple;
-	Oid			peoid;
+	Oid			pgrelid = PG_GETARG_OID(0);
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	PropertyGraphDef *pgdef;
 
-	tuple = SearchSysCache2(PROPGRAPHELALIAS, ObjectIdGetDatum(pgrelid), CStringGetDatum(alias));
-	if (!tuple)
-		ereport(ERROR,
-				errcode(ERRCODE_UNDEFINED_OBJECT),
-				errmsg("property graph \"%s\" has no element with alias \"%s\"",
-					   get_rel_name(pgrelid), alias),
-				parser_errposition(pstate, location));
+	InitMaterializedSRF(fcinfo, 0);
 
-	if (((Form_pg_propgraph_element) GETSTRUCT(tuple))->pgekind != PGEKIND_EDGE)
-		ereport(ERROR,
-				errcode(ERRCODE_SYNTAX_ERROR),
-				errmsg("element \"%s\" of property graph \"%s\" is not an edge",
-					   alias, get_rel_name(pgrelid)),
-				parser_errposition(pstate, location));
+	if (!SearchSysCacheExists1(PROPGRAPHRELID, ObjectIdGetDatum(pgrelid)))
+		return (Datum) 0;
 
-	peoid = ((Form_pg_propgraph_element) GETSTRUCT(tuple))->oid;
+	pgdef = get_propgraph_def(pgrelid);
 
-	ReleaseSysCache(tuple);
-
-	return peoid;
-}
-
-/*
- * Get the element table relation OID from the OID of the element.
- */
-static Oid
-get_element_relid(Oid peid)
-{
-	HeapTuple	tuple;
-	Oid			pgerelid;
-
-	tuple = SearchSysCache1(PROPGRAPHELOID, ObjectIdGetDatum(peid));
-	if (!tuple)
-		elog(ERROR, "cache lookup failed for property graph element %u", peid);
-
-	pgerelid = ((Form_pg_propgraph_element) GETSTRUCT(tuple))->pgerelid;
-
-	ReleaseSysCache(tuple);
-
-	return pgerelid;
-}
-
-/*
- * Get a list of all label OIDs of a graph.
- */
-static List *
-get_graph_label_ids(Oid graphid)
-{
-	Relation	rel;
-	SysScanDesc scan;
-	ScanKeyData key[1];
-	HeapTuple	tuple;
-	List	   *result = NIL;
-
-	rel = table_open(PropgraphLabelRelationId, AccessShareLock);
-	ScanKeyInit(&key[0],
-				Anum_pg_propgraph_label_pglpgid,
-				BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(graphid));
-	scan = systable_beginscan(rel, PropgraphLabelGraphNameIndexId, true, NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
 	{
-		result = lappend_oid(result, ((Form_pg_propgraph_label) GETSTRUCT(tuple))->oid);
-	}
-	systable_endscan(scan);
-	table_close(rel, AccessShareLock);
+		Datum		values[10] = {0};
+		bool		nulls[10] = {0};
 
-	return result;
-}
+		CHECK_FOR_INTERRUPTS();
 
-/*
- * Get a list of all element label OIDs for a label.
- */
-static List *
-get_label_element_label_ids(Oid labelid)
-{
-	Relation	rel;
-	SysScanDesc scan;
-	ScanKeyData key[1];
-	HeapTuple	tuple;
-	List	   *result = NIL;
+		values[0] = CStringGetTextDatum(elem->alias);
+		values[1] = ObjectIdGetDatum(elem->relid);
+		values[2] = CharGetDatum(elem->kind);
+		values[3] = PointerGetDatum(int_list_to_int2_array(elem->key_attnums));
 
-	rel = table_open(PropgraphElementLabelRelationId, AccessShareLock);
-	ScanKeyInit(&key[0],
-				Anum_pg_propgraph_element_label_pgellabelid,
-				BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(labelid));
-	scan = systable_beginscan(rel, PropgraphElementLabelLabelIndexId, true, NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
-	{
-		result = lappend_oid(result, ((Form_pg_propgraph_element_label) GETSTRUCT(tuple))->oid);
-	}
-	systable_endscan(scan);
-	table_close(rel, AccessShareLock);
+		if (elem->kind == PGEKIND_EDGE)
+		{
+			values[4] = CStringGetTextDatum(elem->src_vertex);
+			values[5] = PointerGetDatum(int_list_to_int2_array(elem->src_key_attnums));
+			values[6] = PointerGetDatum(int_list_to_int2_array(elem->src_ref_attnums));
+			values[7] = CStringGetTextDatum(elem->dest_vertex);
+			values[8] = PointerGetDatum(int_list_to_int2_array(elem->dest_key_attnums));
+			values[9] = PointerGetDatum(int_list_to_int2_array(elem->dest_ref_attnums));
+		}
+		else
+		{
+			nulls[4] = nulls[5] = nulls[6] = true;
+			nulls[7] = nulls[8] = nulls[9] = true;
+		}
 
-	return result;
-}
-
-/*
- * Get the names of properties associated with the given element label OID.
- *
- * The result is a list of String nodes (so we can use list functions to
- * detect differences).
- */
-static List *
-get_element_label_property_names(Oid ellabeloid)
-{
-	Relation	rel;
-	SysScanDesc scan;
-	ScanKeyData key[1];
-	HeapTuple	tuple;
-	List	   *result = NIL;
-
-	rel = table_open(PropgraphLabelPropertyRelationId, AccessShareLock);
-
-	ScanKeyInit(&key[0],
-				Anum_pg_propgraph_label_property_plpellabelid,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(ellabeloid));
-
-	scan = systable_beginscan(rel, PropgraphLabelPropertyLabelPropIndexId, true, NULL, 1, key);
-
-	while ((tuple = systable_getnext(scan)))
-	{
-		Form_pg_propgraph_label_property plpform = (Form_pg_propgraph_label_property) GETSTRUCT(tuple);
-
-		result = lappend(result, makeString(get_propgraph_property_name(plpform->plppropid)));
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}
 
-	systable_endscan(scan);
-	table_close(rel, AccessShareLock);
-
-	return result;
+	return (Datum) 0;
 }
 
-/*
- * Get a list of all property OIDs of a graph.
- */
-static List *
-get_graph_property_ids(Oid graphid)
+Datum
+pg_get_propgraph_labels(PG_FUNCTION_ARGS)
 {
-	Relation	rel;
-	SysScanDesc scan;
-	ScanKeyData key[1];
-	HeapTuple	tuple;
-	List	   *result = NIL;
+	Oid			pgrelid = PG_GETARG_OID(0);
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	PropertyGraphDef *pgdef;
 
-	rel = table_open(PropgraphPropertyRelationId, AccessShareLock);
-	ScanKeyInit(&key[0],
-				Anum_pg_propgraph_property_pgppgid,
-				BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(graphid));
-	scan = systable_beginscan(rel, PropgraphPropertyNameIndexId, true, NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	InitMaterializedSRF(fcinfo, 0);
+
+	if (!SearchSysCacheExists1(PROPGRAPHRELID, ObjectIdGetDatum(pgrelid)))
+		return (Datum) 0;
+
+	pgdef = get_propgraph_def(pgrelid);
+
+	foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
 	{
-		result = lappend_oid(result, ((Form_pg_propgraph_property) GETSTRUCT(tuple))->oid);
-	}
-	systable_endscan(scan);
-	table_close(rel, AccessShareLock);
+		foreach_node(PropertyGraphLabelDef, lbl, elem->labels)
+		{
+			Datum		values[2];
+			bool		nulls[2] = {false, false};
 
-	return result;
+			CHECK_FOR_INTERRUPTS();
+
+			values[0] = CStringGetTextDatum(elem->alias);
+			values[1] = CStringGetTextDatum(lbl->labelname);
+			tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+		}
+	}
+
+	return (Datum) 0;
+}
+
+Datum
+pg_get_propgraph_properties(PG_FUNCTION_ARGS)
+{
+	Oid			pgrelid = PG_GETARG_OID(0);
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	PropertyGraphDef *pgdef;
+
+	InitMaterializedSRF(fcinfo, 0);
+
+	if (!SearchSysCacheExists1(PROPGRAPHRELID, ObjectIdGetDatum(pgrelid)))
+		return (Datum) 0;
+
+	pgdef = get_propgraph_def(pgrelid);
+
+	foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
+	{
+		List	   *dpctx = deparse_context_for(get_rel_name(elem->relid), elem->relid);
+
+		foreach_node(PropertyGraphLabelDef, lbl, elem->labels)
+		{
+			foreach_node(PropertyGraphPropertyDef, prop, lbl->properties)
+			{
+				Datum		values[7];
+				bool		nulls[7] = {0};
+				PropertyGraphPropInfo *pinfo = propgraph_find_property(pgdef, prop->propname);
+				char	   *exprstr = deparse_expression(prop->expr, dpctx, false, false);
+
+				CHECK_FOR_INTERRUPTS();
+
+				values[0] = CStringGetTextDatum(elem->alias);
+				values[1] = CStringGetTextDatum(lbl->labelname);
+				values[2] = CStringGetTextDatum(prop->propname);
+				values[3] = CStringGetTextDatum(exprstr);
+				values[4] = ObjectIdGetDatum(pinfo ? pinfo->typid : exprType(prop->expr));
+				values[5] = Int32GetDatum(pinfo ? pinfo->typmod : exprTypmod(prop->expr));
+				values[6] = ObjectIdGetDatum(pinfo ? pinfo->collation : exprCollation(prop->expr));
+
+				tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+			}
+		}
+	}
+
+	return (Datum) 0;
 }

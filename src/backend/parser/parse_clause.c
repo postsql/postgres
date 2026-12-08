@@ -998,7 +998,7 @@ transformRangeGraphTable(ParseState *pstate, RangeGraphTable *rgt)
 		else
 		{
 			if (IsA(colexpr, GraphPropertyRef))
-				colname = get_propgraph_property_name(castNode(GraphPropertyRef, colexpr)->propid);
+				colname = pstrdup(castNode(GraphPropertyRef, colexpr)->propname);
 			else
 			{
 				ereport(ERROR,
