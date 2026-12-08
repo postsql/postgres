@@ -1960,15 +1960,23 @@ grant select on property graph ptg1 to regress_priv_user2;
 set session role regress_priv_user2;
 \dp ptg1
 select * from graph_table (ptg1 match (is atest1) COLUMNS (1 as value)) limit 0; -- ok
--- select privileges on property graph but not table
-select * from graph_table (ptg1 match (is atest5) COLUMNS (1 as value)) limit 0; -- fails
-select * from graph_table (ptg1 match (is lttc) COLUMNS (1 as value)) limit 0; -- fails
+-- default (security definer): select privileges on property graph suffice even
+-- without direct table privileges on atest5
+select * from graph_table (ptg1 match (is atest5) COLUMNS (1 as value)) limit 0; -- ok
+select * from graph_table (ptg1 match (is lttc) COLUMNS (1 as value)) limit 0; -- ok
 set session role regress_priv_user3;
 -- select privileges on table but not property graph
 select * from graph_table (ptg1 match (is atest1) COLUMNS (1 as value)) limit 0; -- fails
 -- select privileges on neither
 select * from graph_table (ptg1 match (is atest5) COLUMNS (1 as value)) limit 0; -- fails
--- column privileges
+-- now switch to security_invoker = true and verify invoker privileges apply
+set session role regress_priv_user1;
+alter property graph ptg1 set (security_invoker = true);
+set session role regress_priv_user2;
+-- select privileges on property graph but not table (fails under security_invoker)
+select * from graph_table (ptg1 match (is atest5) COLUMNS (1 as value)) limit 0; -- fails
+select * from graph_table (ptg1 match (is lttc) COLUMNS (1 as value)) limit 0; -- fails
+-- column privileges under security_invoker
 set session role regress_priv_user1;
 select * from graph_table (ptg1 match (v is lttc) COLUMNS (v.lttck)) limit 0; -- ok
 grant select on property graph ptg1 to regress_priv_user4;
@@ -1986,7 +1994,7 @@ set session role regress_priv_user4;
 create view atpgv2 as select * from graph_table (ptg1 match (v is ltv) COLUMNS (v.ltvk)) limit 0;
 -- though the session user is the owner of the view and also has access to the
 -- property graph, it does not have access to a table referenced in the graph
--- pattern
+-- pattern (because ptg1 has security_invoker = true)
 select * from atpgv2; -- fail
 grant select on atpgv2 to regress_priv_user2;
 -- The user who otherwise does not have access to the property graph, gets
@@ -1994,6 +2002,22 @@ grant select on atpgv2 to regress_priv_user2;
 -- it has access to the tables referenced in the graph pattern.
 set session role regress_priv_user2;
 select * from atpgv2; -- ok
+-- resetting security_invoker restores definer semantics for atpgv2
+set session role regress_priv_user1;
+alter property graph ptg1 reset (security_invoker);
+set session role regress_priv_user4;
+select * from atpgv2; -- ok
+-- DDL-time SELECT privilege checks (ISO/IEC 9075-16 Clause 11.19 Access Rule 2):
+-- non-owner with column-level SELECT can create a property graph over those columns
+create property graph ptg_nonowner
+	vertex tables (atest5 key (four) properties (four)); -- ok
+select * from graph_table (ptg_nonowner match (v is atest5) columns (v.four)) limit 0; -- ok
+drop property graph ptg_nonowner;
+-- non-owner without SELECT on referenced column/table is rejected at DDL time
+create property graph ptg_nonowner_fail
+	vertex tables (atest5 key (four) properties (three)); -- fail
+create property graph ptg_nonowner_fail
+	vertex tables (atest2 key (col1)); -- fail
 
 -- clean up
 

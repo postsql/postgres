@@ -399,6 +399,28 @@ ALTER PROPERTY GRAPH g1 ADD VERTEX TABLES (t1 KEY (a));  -- error
 ALTER PROPERTY GRAPH IF EXISTS g1 SET SCHEMA create_property_graph_tests_2;
 DROP PROPERTY GRAPH IF EXISTS g1;
 
+-- security_invoker option and pg_get_propgraphdef() round-trip
+CREATE PROPERTY GRAPH g_invoker WITH (security_invoker = true)
+    VERTEX TABLES (t1 KEY (a));
+SELECT pg_get_propgraphdef('g_invoker'::regclass);
+ALTER PROPERTY GRAPH g_invoker RESET (security_invoker);
+SELECT pg_get_propgraphdef('g_invoker'::regclass);
+ALTER PROPERTY GRAPH g_invoker SET (security_invoker = true);
+SELECT pg_get_propgraphdef('g_invoker'::regclass);
+
+-- schema evolution & dependency tracking (VIEW-like parse-tree storage)
+CREATE TABLE ev_v (id int PRIMARY KEY, val text);
+INSERT INTO ev_v VALUES (1, 'hello');
+CREATE PROPERTY GRAPH ev_g VERTEX TABLES (ev_v KEY (id) PROPERTIES (id, val));
+ALTER TABLE ev_v RENAME COLUMN val TO label_text;
+ALTER TABLE ev_v RENAME TO ev_v_renamed;
+SELECT pg_get_propgraphdef('ev_g'::regclass);
+SELECT * FROM GRAPH_TABLE (ev_g MATCH (v IS ev_v) COLUMNS (v.id, v.val));
+ALTER TABLE ev_v_renamed ALTER COLUMN label_text TYPE varchar(10);  -- error
+ALTER TABLE ev_v_renamed DROP COLUMN label_text;  -- error (RESTRICT)
+ALTER TABLE ev_v_renamed DROP COLUMN label_text CASCADE;
+DROP TABLE ev_v_renamed;
+
 DROP ROLE regress_graph_user1, regress_graph_user2;
 
 -- leave remaining objects behind for pg_upgrade/pg_dump tests

@@ -42,6 +42,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
 #include "parser/parse_clause.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
@@ -85,6 +86,8 @@ static List *build_element_labels(Oid relid,
 								  const char *aliasname,
 								  const List *raw_labels);
 static void validate_propgraph_def(PropertyGraphDef *pgdef);
+static void check_propgraph_select_privs(const PropertyGraphDef *pgdef,
+										 Oid userid);
 static Oid	store_propgraph_def(Oid pgrelid, PropertyGraphDef *pgdef,
 								bool is_update);
 static void record_propgraph_dependencies(Oid pgdefOid, Oid pgrelid,
@@ -221,8 +224,7 @@ build_vertex_element_def(ParseState *pstate,
 	Relation	rel;
 
 	elem->kind = PGEKIND_VERTEX;
-	elem->relid = RangeVarGetRelidExtended(vertex->vtable, AccessShareLock, 0,
-										   RangeVarCallbackOwnsRelation, NULL);
+	elem->relid = RangeVarGetRelid(vertex->vtable, AccessShareLock, false);
 	rel = table_open(elem->relid, NoLock);
 
 	if (components_persistence && rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
@@ -253,8 +255,7 @@ build_edge_element_def(ParseState *pstate,
 	Relation	destrel;
 
 	elem->kind = PGEKIND_EDGE;
-	elem->relid = RangeVarGetRelidExtended(edge->etable, AccessShareLock, 0,
-										   RangeVarCallbackOwnsRelation, NULL);
+	elem->relid = RangeVarGetRelid(edge->etable, AccessShareLock, false);
 	rel = table_open(elem->relid, NoLock);
 
 	if (components_persistence && rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
@@ -358,7 +359,14 @@ CreatePropGraph(ParseState *pstate, const CreatePropGraphStmt *stmt)
 	/* Validate graph-wide consistency and populate pgdef->properties */
 	validate_propgraph_def(pgdef);
 
+	/*
+	 * Verify SELECT privilege on all referenced element tables/columns
+	 * (ISO/IEC 9075-16 Clause 11.19 Access Rule 2).
+	 */
+	check_propgraph_select_privs(pgdef, GetUserId());
+
 	cstmt->relation = stmt->pgname;
+	cstmt->options = stmt->options;
 	cstmt->oncommit = ONCOMMIT_NOOP;
 
 	/*
@@ -852,6 +860,73 @@ validate_propgraph_def(PropertyGraphDef *pgdef)
 	pgdef->properties = all_props;
 }
 
+/*
+ * Check that userid holds SELECT privilege (table-level or column-level) on
+ * every column referenced by a property graph definition, per ISO/IEC 9075-16
+ * Clause 11.19 Access Rule 2.
+ */
+static void
+check_rel_cols_select_priv(Oid relid, const List *attnums, Oid userid)
+{
+	if (pg_class_aclcheck(relid, userid, ACL_SELECT) == ACLCHECK_OK)
+		return;
+
+	foreach_int(attnum, attnums)
+	{
+		if (pg_attribute_aclcheck(relid, attnum, userid, ACL_SELECT) != ACLCHECK_OK)
+			aclcheck_error(ACLCHECK_NO_PRIV,
+						   get_relkind_objtype(get_rel_relkind(relid)),
+						   get_rel_name(relid));
+	}
+}
+
+static void
+check_propgraph_select_privs(const PropertyGraphDef *pgdef, Oid userid)
+{
+	foreach_node(PropertyGraphElementDef, elem, pgdef->elements)
+	{
+		bool		has_table_select =
+			(pg_class_aclcheck(elem->relid, userid, ACL_SELECT) == ACLCHECK_OK);
+
+		if (!has_table_select)
+		{
+			check_rel_cols_select_priv(elem->relid, elem->key_attnums, userid);
+
+			foreach_node(PropertyGraphLabelDef, lbl, elem->labels)
+			{
+				foreach_node(PropertyGraphPropertyDef, prop, lbl->properties)
+				{
+					List	   *vars = pull_vars_of_level(prop->expr, 0);
+
+					foreach_node(Var, var, vars)
+					{
+						if (pg_attribute_aclcheck(elem->relid, var->varattno,
+												  userid, ACL_SELECT) != ACLCHECK_OK)
+							aclcheck_error(ACLCHECK_NO_PRIV,
+										   get_relkind_objtype(get_rel_relkind(elem->relid)),
+										   get_rel_name(elem->relid));
+					}
+					list_free(vars);
+				}
+			}
+		}
+
+		if (elem->kind == PGEKIND_EDGE)
+		{
+			PropertyGraphElementDef *src = propgraph_find_element(pgdef, elem->src_vertex);
+			PropertyGraphElementDef *dst = propgraph_find_element(pgdef, elem->dest_vertex);
+
+			if (!has_table_select)
+			{
+				check_rel_cols_select_priv(elem->relid, elem->src_key_attnums, userid);
+				check_rel_cols_select_priv(elem->relid, elem->dest_key_attnums, userid);
+			}
+			check_rel_cols_select_priv(src->relid, elem->src_ref_attnums, userid);
+			check_rel_cols_select_priv(dst->relid, elem->dest_ref_attnums, userid);
+		}
+	}
+}
+
 /* ================================================================
  * Catalog storage & dependency tracking (pg_propgraph)
  * ================================================================
@@ -1264,6 +1339,7 @@ AlterPropGraph(ParseState *pstate, const AlterPropGraphStmt *stmt)
 	}
 
 	validate_propgraph_def(pgdef);
+	check_propgraph_select_privs(pgdef, GetUserId());
 
 	/*
 	 * If labels, properties, or elements were dropped, ensure no dependent

@@ -2385,6 +2385,58 @@ AlterTableStmt:
 					n->missing_ok = true;
 					$$ = (Node *) n;
 				}
+		|	ALTER PROPERTY GRAPH qualified_name SET reloptions
+				{
+					AlterTableStmt *n = makeNode(AlterTableStmt);
+					AlterTableCmd *c = makeNode(AlterTableCmd);
+
+					c->subtype = AT_SetRelOptions;
+					c->def = (Node *) $6;
+					n->relation = $4;
+					n->cmds = list_make1(c);
+					n->objtype = OBJECT_PROPGRAPH;
+					n->missing_ok = false;
+					$$ = (Node *) n;
+				}
+		|	ALTER PROPERTY GRAPH IF_P EXISTS qualified_name SET reloptions
+				{
+					AlterTableStmt *n = makeNode(AlterTableStmt);
+					AlterTableCmd *c = makeNode(AlterTableCmd);
+
+					c->subtype = AT_SetRelOptions;
+					c->def = (Node *) $8;
+					n->relation = $6;
+					n->cmds = list_make1(c);
+					n->objtype = OBJECT_PROPGRAPH;
+					n->missing_ok = true;
+					$$ = (Node *) n;
+				}
+		|	ALTER PROPERTY GRAPH qualified_name RESET reloptions
+				{
+					AlterTableStmt *n = makeNode(AlterTableStmt);
+					AlterTableCmd *c = makeNode(AlterTableCmd);
+
+					c->subtype = AT_ResetRelOptions;
+					c->def = (Node *) $6;
+					n->relation = $4;
+					n->cmds = list_make1(c);
+					n->objtype = OBJECT_PROPGRAPH;
+					n->missing_ok = false;
+					$$ = (Node *) n;
+				}
+		|	ALTER PROPERTY GRAPH IF_P EXISTS qualified_name RESET reloptions
+				{
+					AlterTableStmt *n = makeNode(AlterTableStmt);
+					AlterTableCmd *c = makeNode(AlterTableCmd);
+
+					c->subtype = AT_ResetRelOptions;
+					c->def = (Node *) $8;
+					n->relation = $6;
+					n->cmds = list_make1(c);
+					n->objtype = OBJECT_PROPGRAPH;
+					n->missing_ok = true;
+					$$ = (Node *) n;
+				}
 		|	ALTER MATERIALIZED VIEW ALL IN_P TABLESPACE name SET TABLESPACE name opt_nowait
 				{
 					AlterTableMoveAllStmt *n =
@@ -9435,14 +9487,15 @@ opt_if_exists: IF_P EXISTS						{ $$ = true; }
  *
  *****************************************************************************/
 
-CreatePropGraphStmt: CREATE OptTemp PROPERTY GRAPH qualified_name opt_vertex_tables_clause opt_edge_tables_clause
+CreatePropGraphStmt: CREATE OptTemp PROPERTY GRAPH qualified_name opt_reloptions opt_vertex_tables_clause opt_edge_tables_clause
 				{
 					CreatePropGraphStmt *n = makeNode(CreatePropGraphStmt);
 
 					n->pgname = $5;
 					n->pgname->relpersistence = $2;
-					n->vertex_tables = $6;
-					n->edge_tables = $7;
+					n->options = $6;
+					n->vertex_tables = $7;
+					n->edge_tables = $8;
 
 					$$ = (Node *)n;
 				}

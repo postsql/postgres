@@ -14,6 +14,7 @@
 #include "postgres.h"
 
 #include "access/genam.h"
+#include "access/relation.h"
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "access/htup_details.h"
@@ -39,6 +40,7 @@
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/rel.h"
 #include "utils/ruleutils.h"
 #include "utils/syscache.h"
 
@@ -90,10 +92,10 @@ static List *build_edge_vertex_link_quals(const PropertyGraphElementDef *edge,
 										  const List *key_attnums,
 										  const List *ref_attnums,
 										  const List *eqops);
-static List *generate_queries_for_path_pattern(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *path_pattern);
-static Query *generate_query_for_graph_path(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *graph_path);
+static List *generate_queries_for_path_pattern(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *path_pattern, Oid checkAsUser);
+static Query *generate_query_for_graph_path(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *graph_path, Oid checkAsUser);
 static Node *generate_setop_from_pathqueries(List *pathqueries, List **rtable, List **targetlist);
-static List *generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos);
+static List *generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos, Oid checkAsUser);
 static Query *generate_query_for_empty_path_pattern(RangeTblEntry *rte);
 static Query *generate_union_from_pathqueries(List **pathqueries);
 static List *get_path_elements_for_path_factor(Oid propgraphid, const PropertyGraphDef *pgdef, struct path_factor *pf);
@@ -106,6 +108,8 @@ Query *
 rewriteGraphTable(Query *parsetree, int rt_index)
 {
 	RangeTblEntry *rte;
+	Relation	pgrel;
+	Oid			checkAsUser;
 	PropertyGraphDef *pgdef;
 	Query	   *graph_table_query;
 	List	   *path_pattern;
@@ -115,9 +119,19 @@ rewriteGraphTable(Query *parsetree, int rt_index)
 
 	Assert(list_length(rte->graph_pattern->path_pattern_list) == 1);
 
+	/*
+	 * Determine whose privileges and RLS policies apply when accessing
+	 * underlying element tables: the property graph owner by default
+	 * (matching VIEWs and ISO/IEC 9075-16 Clause 11.19 General Rule 4 /
+	 * Clause 12.2), or the invoking user if security_invoker is set.
+	 */
+	pgrel = relation_open(rte->relid, AccessShareLock);
+	checkAsUser = RelationHasSecurityInvoker(pgrel) ? InvalidOid : pgrel->rd_rel->relowner;
+	relation_close(pgrel, NoLock);
+
 	pgdef = get_propgraph_def(rte->relid);
 	path_pattern = linitial(rte->graph_pattern->path_pattern_list);
-	pathqueries = generate_queries_for_path_pattern(rte, pgdef, path_pattern);
+	pathqueries = generate_queries_for_path_pattern(rte, pgdef, path_pattern, checkAsUser);
 	graph_table_query = generate_union_from_pathqueries(&pathqueries);
 
 	AcquireRewriteLocks(graph_table_query, true, false);
@@ -170,7 +184,7 @@ rewriteGraphTable(Query *parsetree, int rt_index)
  * the GRAPH_TABLE clause represented by given 'rte'.
  */
 static List *
-generate_queries_for_path_pattern(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *path_pattern)
+generate_queries_for_path_pattern(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *path_pattern, Oid checkAsUser)
 {
 	List	   *pathqueries = NIL;
 	List	   *path_elem_lists = NIL;
@@ -342,7 +356,8 @@ generate_queries_for_path_pattern(RangeTblEntry *rte, const PropertyGraphDef *pg
 								  get_path_elements_for_path_factor(rte->relid, pgdef, pf));
 
 	pathqueries = generate_queries_for_path_pattern_recurse(rte, pgdef, pathqueries,
-															NIL, path_elem_lists, 0);
+															NIL, path_elem_lists, 0,
+															checkAsUser);
 	if (!pathqueries)
 		pathqueries = list_make1(generate_query_for_empty_path_pattern(rte));
 
@@ -356,7 +371,7 @@ generate_queries_for_path_pattern(RangeTblEntry *rte, const PropertyGraphDef *pg
  * built.
  */
 static List *
-generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos)
+generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos, Oid checkAsUser)
 {
 	List	   *path_elems = list_nth_node(List, path_elem_lists, elempos);
 
@@ -376,7 +391,7 @@ generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, const PropertyGrap
 		 */
 		if (list_length(path_elem_lists) == list_length(cur_path))
 		{
-			Query	   *pathquery = generate_query_for_graph_path(rte, pgdef, cur_path);
+			Query	   *pathquery = generate_query_for_graph_path(rte, pgdef, cur_path, checkAsUser);
 
 			Assert(elempos == list_length(path_elem_lists) - 1);
 			if (pathquery)
@@ -386,7 +401,8 @@ generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, const PropertyGrap
 			pathqueries = generate_queries_for_path_pattern_recurse(rte, pgdef, pathqueries,
 																	cur_path,
 																	path_elem_lists,
-																	elempos + 1);
+																	elempos + 1,
+																	checkAsUser);
 		/* Make way for the next element at the same position. */
 		cur_path = list_delete_last(cur_path);
 	}
@@ -416,7 +432,7 @@ generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, const PropertyGrap
  * More details in the prologue of generate_queries_for_path_pattern().
  */
 static Query *
-generate_query_for_graph_path(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *graph_path)
+generate_query_for_graph_path(RangeTblEntry *rte, const PropertyGraphDef *pgdef, List *graph_path, Oid checkAsUser)
 {
 	Query	   *path_query = makeNode(Query);
 	List	   *fromlist = NIL;
@@ -500,17 +516,16 @@ generate_query_for_graph_path(RangeTblEntry *rte, const PropertyGraphDef *pgdef,
 		/*
 		 * Create RangeTblEntry for this element table.
 		 *
-		 * SQL/PGQ standard (Ref. Section 11.19, Access rule 2 and General
-		 * rule 4) does not specify whose access privileges to use when
-		 * accessing the element tables: property graph owner's or current
-		 * user's. It is safer to use current user's privileges to avoid
-		 * unprivileged data access through a property graph. This is inline
-		 * with the views being security_invoker by default.
+		 * Access privileges (and RLS policies) on underlying element tables
+		 * are checked as the property graph owner by default, or as the
+		 * invoking user if the property graph has security_invoker enabled
+		 * (consistent with VIEWs and ISO/IEC 9075-16 Clause 11.19 / 12.2).
 		 */
 		rel = table_open(pe->elem->relid, AccessShareLock);
 		pni = addRangeTableEntryForRelation(make_parsestate(NULL), rel, AccessShareLock,
 											NULL, true, false);
 		table_close(rel, NoLock);
+		pni->p_perminfo->checkAsUser = checkAsUser;
 		path_query->rtable = lappend(path_query->rtable, pni->p_rte);
 		path_query->rteperminfos = lappend(path_query->rteperminfos, pni->p_perminfo);
 		pni->p_rte->perminfoindex = list_length(path_query->rteperminfos);

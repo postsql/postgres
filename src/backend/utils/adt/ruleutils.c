@@ -1641,6 +1641,32 @@ pg_get_propgraphdef(PG_FUNCTION_ARGS)
 	appendStringInfo(&buf, "CREATE PROPERTY GRAPH %s",
 					 quote_qualified_identifier(nsp, name));
 
+	{
+		bool		isnull;
+		Datum		relopts = SysCacheGetAttr(RELOID, classtup,
+											  Anum_pg_class_reloptions, &isnull);
+
+		if (!isnull)
+		{
+			ArrayType  *arr = DatumGetArrayTypeP(relopts);
+			Datum	   *elems;
+			int			nelems;
+
+			deconstruct_array_builtin(arr, TEXTOID, &elems, NULL, &nelems);
+			if (nelems > 0)
+			{
+				appendStringInfoString(&buf, " WITH (");
+				for (int i = 0; i < nelems; i++)
+				{
+					if (i > 0)
+						appendStringInfoString(&buf, ", ");
+					appendStringInfoString(&buf, TextDatumGetCString(elems[i]));
+				}
+				appendStringInfoChar(&buf, ')');
+			}
+		}
+	}
+
 	ReleaseSysCache(classtup);
 
 	pgdef = get_propgraph_def(pgrelid);

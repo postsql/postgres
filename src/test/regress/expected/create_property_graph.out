@@ -913,5 +913,68 @@ ALTER PROPERTY GRAPH IF EXISTS g1 SET SCHEMA create_property_graph_tests_2;
 NOTICE:  relation "g1" does not exist, skipping
 DROP PROPERTY GRAPH IF EXISTS g1;
 NOTICE:  property graph "g1" does not exist, skipping
+-- security_invoker option and pg_get_propgraphdef() round-trip
+CREATE PROPERTY GRAPH g_invoker WITH (security_invoker = true)
+    VERTEX TABLES (t1 KEY (a));
+SELECT pg_get_propgraphdef('g_invoker'::regclass);
+                                   pg_get_propgraphdef                                    
+------------------------------------------------------------------------------------------
+ CREATE PROPERTY GRAPH create_property_graph_tests.g_invoker WITH (security_invoker=true)+
+     VERTEX TABLES (                                                                     +
+         t1 KEY (a) PROPERTIES (a, b)                                                    +
+     )
+(1 row)
+
+ALTER PROPERTY GRAPH g_invoker RESET (security_invoker);
+SELECT pg_get_propgraphdef('g_invoker'::regclass);
+                     pg_get_propgraphdef                     
+-------------------------------------------------------------
+ CREATE PROPERTY GRAPH create_property_graph_tests.g_invoker+
+     VERTEX TABLES (                                        +
+         t1 KEY (a) PROPERTIES (a, b)                       +
+     )
+(1 row)
+
+ALTER PROPERTY GRAPH g_invoker SET (security_invoker = true);
+SELECT pg_get_propgraphdef('g_invoker'::regclass);
+                                   pg_get_propgraphdef                                    
+------------------------------------------------------------------------------------------
+ CREATE PROPERTY GRAPH create_property_graph_tests.g_invoker WITH (security_invoker=true)+
+     VERTEX TABLES (                                                                     +
+         t1 KEY (a) PROPERTIES (a, b)                                                    +
+     )
+(1 row)
+
+-- schema evolution & dependency tracking (VIEW-like parse-tree storage)
+CREATE TABLE ev_v (id int PRIMARY KEY, val text);
+INSERT INTO ev_v VALUES (1, 'hello');
+CREATE PROPERTY GRAPH ev_g VERTEX TABLES (ev_v KEY (id) PROPERTIES (id, val));
+ALTER TABLE ev_v RENAME COLUMN val TO label_text;
+ALTER TABLE ev_v RENAME TO ev_v_renamed;
+SELECT pg_get_propgraphdef('ev_g'::regclass);
+                           pg_get_propgraphdef                            
+--------------------------------------------------------------------------
+ CREATE PROPERTY GRAPH create_property_graph_tests.ev_g                  +
+     VERTEX TABLES (                                                     +
+         ev_v_renamed AS ev_v KEY (id) PROPERTIES (id, label_text AS val)+
+     )
+(1 row)
+
+SELECT * FROM GRAPH_TABLE (ev_g MATCH (v IS ev_v) COLUMNS (v.id, v.val));
+ id |  val  
+----+-------
+  1 | hello
+(1 row)
+
+ALTER TABLE ev_v_renamed ALTER COLUMN label_text TYPE varchar(10);  -- error
+ERROR:  cannot alter type of a column used by a property graph
+DETAIL:  property graph ev_g depends on column "label_text".
+ALTER TABLE ev_v_renamed DROP COLUMN label_text;  -- error (RESTRICT)
+ERROR:  cannot drop column label_text of table ev_v_renamed because other objects depend on it
+DETAIL:  property graph ev_g depends on column label_text of table ev_v_renamed
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ALTER TABLE ev_v_renamed DROP COLUMN label_text CASCADE;
+NOTICE:  drop cascades to property graph ev_g
+DROP TABLE ev_v_renamed;
 DROP ROLE regress_graph_user1, regress_graph_user2;
 -- leave remaining objects behind for pg_upgrade/pg_dump tests

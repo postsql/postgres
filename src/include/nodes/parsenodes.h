@@ -4268,6 +4268,7 @@ typedef struct CreatePropGraphStmt
 	RangeVar   *pgname;
 	List	   *vertex_tables;
 	List	   *edge_tables;
+	List	   *options;
 } CreatePropGraphStmt;
 
 typedef struct PropGraphVertex
