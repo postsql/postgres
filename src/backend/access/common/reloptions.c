@@ -137,8 +137,8 @@ static relopt_bool boolRelOpts[] =
 	{
 		{
 			"security_invoker",
-			"Privileges on underlying relations are checked as the invoking user, not the view owner",
-			RELOPT_KIND_VIEW,
+			"Privileges on underlying relations are checked as the invoking user, not the view or property graph owner",
+			RELOPT_KIND_VIEW | RELOPT_KIND_PROPGRAPH,
 			AccessExclusiveLock
 		},
 		false
@@ -1619,6 +1619,9 @@ extractRelOptions(HeapTuple tuple, TupleDesc tupdesc,
 		case RELKIND_VIEW:
 			options = view_reloptions(datum, false);
 			break;
+		case RELKIND_PROPGRAPH:
+			options = propgraph_reloptions(datum, false);
+			break;
 		case RELKIND_INDEX:
 		case RELKIND_PARTITIONED_INDEX:
 			options = index_reloptions(amoptions, datum, false);
@@ -2356,6 +2359,23 @@ view_reloptions(Datum reloptions, bool validate)
 
 	return (bytea *) build_reloptions(reloptions, validate,
 									  RELOPT_KIND_VIEW,
+									  sizeof(ViewOptions),
+									  tab, lengthof(tab));
+}
+
+/*
+ * Option parser for property graphs
+ */
+bytea *
+propgraph_reloptions(Datum reloptions, bool validate)
+{
+	static const relopt_parse_elt tab[] = {
+		{"security_invoker", RELOPT_TYPE_BOOL,
+		offsetof(ViewOptions, security_invoker)}
+	};
+
+	return (bytea *) build_reloptions(reloptions, validate,
+									  RELOPT_KIND_PROPGRAPH,
 									  sizeof(ViewOptions),
 									  tab, lengthof(tab));
 }

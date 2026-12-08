@@ -475,7 +475,8 @@ typedef struct ViewOptions
  *		Note multiple eval of argument!
  */
 #define RelationHasSecurityInvoker(relation)								\
-	(AssertMacro(relation->rd_rel->relkind == RELKIND_VIEW),				\
+	(AssertMacro(relation->rd_rel->relkind == RELKIND_VIEW ||				\
+				 relation->rd_rel->relkind == RELKIND_PROPGRAPH),			\
 	 (relation)->rd_options ?												\
 	  ((ViewOptions *) (relation)->rd_options)->security_invoker : false)
 

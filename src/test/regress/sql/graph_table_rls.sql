@@ -117,6 +117,16 @@ SELECT * FROM GRAPH_TABLE (cabinet
                            COLUMNS (u.pguser, a.aid, d.dtitle, d.dlevel))
          ORDER BY 1, 2, 3, 4;
 
+-- By default, property graphs use owner (definer) privileges and RLS context,
+-- matching VIEWs: alice owns both cabinet and document_people, so bob sees all
+-- rows until security_invoker = true is enabled.
+SET SESSION AUTHORIZATION regress_graph_rls_bob;
+EXECUTE graph_rls_query;
+
+-- Enable security_invoker so RLS policies are evaluated as the invoking user.
+SET SESSION AUTHORIZATION regress_graph_rls_alice;
+ALTER PROPERTY GRAPH cabinet SET (security_invoker = true);
+
 -- viewpoint from regress_graph_rls_bob
 SET SESSION AUTHORIZATION regress_graph_rls_bob;
 EXECUTE graph_rls_query;
@@ -193,7 +203,7 @@ CREATE POLICY p1 ON document AS PERMISSIVE
 CREATE POLICY p2 ON document AS RESTRICTIVE TO regress_graph_rls_dave
     USING (dtitle <> 'Scientists');
 
-CREATE PROPERTY GRAPH cabinet
+CREATE PROPERTY GRAPH cabinet WITH (security_invoker = true)
     VERTEX TABLES (users KEY (uid), document KEY (did))
     EDGE TABLES (accessed KEY (aid)
                  SOURCE KEY (uid) REFERENCES users (uid)
@@ -262,7 +272,7 @@ CREATE POLICY p1 ON document AS PERMISSIVE
 CREATE POLICY p2 ON document AS RESTRICTIVE TO regress_graph_rls_dave
     USING (dtitle <> 'Scientists');
 
-CREATE PROPERTY GRAPH cabinet
+CREATE PROPERTY GRAPH cabinet WITH (security_invoker = true)
     VERTEX TABLES (users KEY (uid), document KEY (did))
     EDGE TABLES (accessed KEY (aid)
                  SOURCE KEY (uid) REFERENCES users (uid)

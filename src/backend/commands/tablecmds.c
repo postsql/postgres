@@ -347,6 +347,7 @@ struct DropRelationCallbackState
 #define		ATT_PARTITIONED_INDEX	0x0040
 #define		ATT_SEQUENCE			0x0080
 #define		ATT_PARTITIONED_TABLE	0x0100
+#define		ATT_PROPGRAPH			0x0200
 
 /*
  * ForeignTruncateInfo
@@ -975,6 +976,9 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 	{
 		case RELKIND_VIEW:
 			(void) view_reloptions(reloptions, true);
+			break;
+		case RELKIND_PROPGRAPH:
+			(void) propgraph_reloptions(reloptions, true);
 			break;
 		case RELKIND_PARTITIONED_TABLE:
 			(void) partitioned_table_reloptions(reloptions, true);
@@ -5261,7 +5265,7 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 		case AT_ReplaceRelOptions:	/* reset them all, then set just these */
 			ATSimplePermissions(cmd->subtype, rel,
 								ATT_TABLE | ATT_PARTITIONED_TABLE | ATT_VIEW |
-								ATT_MATVIEW | ATT_INDEX);
+								ATT_MATVIEW | ATT_INDEX | ATT_PROPGRAPH);
 			/* This command never recurses */
 			/* No command-specific prep needed */
 			pass = AT_PASS_MISC;
@@ -6862,6 +6866,9 @@ ATSimplePermissions(AlterTableType cmdtype, Relation rel, int allowed_targets)
 			break;
 		case RELKIND_SEQUENCE:
 			actual_target = ATT_SEQUENCE;
+			break;
+		case RELKIND_PROPGRAPH:
+			actual_target = ATT_PROPGRAPH;
 			break;
 		default:
 			actual_target = 0;
@@ -18042,6 +18049,9 @@ ATExecSetRelOptions(Relation rel, List *defList, AlterTableType operation,
 			break;
 		case RELKIND_VIEW:
 			(void) view_reloptions(newOptions, true);
+			break;
+		case RELKIND_PROPGRAPH:
+			(void) propgraph_reloptions(newOptions, true);
 			break;
 		case RELKIND_INDEX:
 		case RELKIND_PARTITIONED_INDEX:
