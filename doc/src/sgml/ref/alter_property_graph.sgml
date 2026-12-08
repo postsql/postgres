@@ -50,6 +50,8 @@ ALTER PROPERTY GRAPH <replaceable class="parameter">name</replaceable> ALTER
 ALTER PROPERTY GRAPH <replaceable class="parameter">name</replaceable> OWNER TO { <replaceable class="parameter">new_owner</replaceable> | CURRENT_USER | SESSION_USER }
 ALTER PROPERTY GRAPH <replaceable class="parameter">name</replaceable> RENAME TO <replaceable class="parameter">new_name</replaceable>
 ALTER PROPERTY GRAPH [ IF EXISTS ] <replaceable class="parameter">name</replaceable> SET SCHEMA <replaceable class="parameter">new_schema</replaceable>
+ALTER PROPERTY GRAPH [ IF EXISTS ] <replaceable class="parameter">name</replaceable> SET ( <replaceable class="parameter">property_graph_option_name</replaceable> [= <replaceable class="parameter">property_graph_option_value</replaceable>] [, ... ] )
+ALTER PROPERTY GRAPH [ IF EXISTS ] <replaceable class="parameter">name</replaceable> RESET ( <replaceable class="parameter">property_graph_option_name</replaceable> [, ... ] )
 </synopsis>
  </refsynopsisdiv>
 
@@ -149,6 +151,17 @@ ALTER PROPERTY GRAPH [ IF EXISTS ] <replaceable class="parameter">name</replacea
      <listitem>
       <para>
        This form moves the property graph into another schema.
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry>
+     <term><literal>SET ( <replaceable class="parameter">property_graph_option_name</replaceable> [= <replaceable class="parameter">property_graph_option_value</replaceable>] [, ... ] )</literal></term>
+     <term><literal>RESET ( <replaceable class="parameter">property_graph_option_name</replaceable> [, ... ] )</literal></term>
+     <listitem>
+      <para>
+       This form sets or resets property graph options, such as
+       <literal>security_invoker</literal>.
       </para>
      </listitem>
     </varlistentry>
