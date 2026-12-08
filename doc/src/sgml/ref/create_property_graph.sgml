@@ -22,6 +22,7 @@ PostgreSQL documentation
  <refsynopsisdiv>
 <synopsis>
 CREATE [ TEMP | TEMPORARY ] PROPERTY GRAPH <replaceable class="parameter">name</replaceable>
+    [ WITH ( <replaceable class="parameter">property_graph_option_name</replaceable> [= <replaceable class="parameter">property_graph_option_value</replaceable>] [, ... ] ) ]
     [ {VERTEX|NODE} TABLES ( <replaceable class="parameter">vertex_table_definition</replaceable> [, ...] ) ]
     [ {EDGE|RELATIONSHIP} TABLES ( <replaceable class="parameter">edge_table_definition</replaceable> [, ...] ) ]
 
@@ -279,10 +280,13 @@ CREATE PROPERTY GRAPH g1
 
   <para>
    Access to the base relations underlying the <literal>GRAPH_TABLE</literal>
-   clause is determined by the permissions of the user executing the query,
-   rather than the property graph owner. Thus, the user of a property graph must
-   have the relevant permissions on the property graph and base relations
-   underlying the <literal>GRAPH_TABLE</literal> clause.
+   clause is determined by the permissions of the property graph owner by
+   default, matching <command>CREATE VIEW</command> and ISO/IEC 9075-16.
+   If the <literal>security_invoker</literal> option is set to
+   <literal>true</literal>, permissions and row-level security policies on
+   underlying base relations are checked as the invoking user instead.
+   To create a property graph, the user must have <literal>SELECT</literal>
+   privilege on all referenced columns of the underlying element tables.
   </para>
  </refsect1>
 
