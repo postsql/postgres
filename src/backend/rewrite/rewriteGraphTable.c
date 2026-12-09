@@ -80,6 +80,8 @@ struct path_element
 	/* Path factor from which this element is derived. */
 	struct path_factor *path_factor;
 	const PropertyGraphElementDef *elem;
+	/* True for the reverse-direction expansion of EDGE_PATTERN_ANY. */
+	bool		reversed;
 	/* Source and destination conditions for an edge element. */
 	List	   *src_quals;
 	List	   *dest_quals;
@@ -465,27 +467,31 @@ generate_query_for_graph_path(RangeTblEntry *rte, const PropertyGraphDef *pgdef,
 			Assert(pf->src_pf == src_pe->path_factor &&
 				   pf->dest_pf == dest_pe->path_factor);
 
-			if (strcmp(src_pe->elem->alias, pe->elem->src_vertex) == 0 &&
-				strcmp(dest_pe->elem->alias, pe->elem->dest_vertex) == 0)
+			if (!pe->reversed)
+			{
+				if (strcmp(src_pe->elem->alias, pe->elem->src_vertex) != 0 ||
+					strcmp(dest_pe->elem->alias, pe->elem->dest_vertex) != 0)
+					return NULL;
+
 				edge_qual = makeBoolExpr(AND_EXPR,
 										 list_concat(copyObject(pe->src_quals),
 													 copyObject(pe->dest_quals)),
 										 -1);
-
-			/*
-			 * An edge pattern in any direction matches edges in both
-			 * directions, try swapping source and destination. When the
-			 * source and destination is the same vertex table, quals
-			 * corresponding to either direction may get satisfied. Hence OR
-			 * the quals corresponding to both the directions.
-			 */
-			if (pf->kind == EDGE_PATTERN_ANY &&
-				strcmp(dest_pe->elem->alias, pe->elem->src_vertex) == 0 &&
-				strcmp(src_pe->elem->alias, pe->elem->dest_vertex) == 0)
+				qual_exprs = lappend(qual_exprs, edge_qual);
+			}
+			else
 			{
-				List	   *src_quals = copyObject(pe->dest_quals);
-				List	   *dest_quals = copyObject(pe->src_quals);
-				Expr	   *rev_edge_qual;
+				List	   *src_quals;
+				List	   *dest_quals;
+
+				Assert(pf->kind == EDGE_PATTERN_ANY);
+
+				if (strcmp(dest_pe->elem->alias, pe->elem->src_vertex) != 0 ||
+					strcmp(src_pe->elem->alias, pe->elem->dest_vertex) != 0)
+					return NULL;
+
+				src_quals = copyObject(pe->dest_quals);
+				dest_quals = copyObject(pe->src_quals);
 
 				/* Swap the source and destination varnos in the quals. */
 				ChangeVarNodes((Node *) dest_quals, pe->path_factor->src_pf->factorpos + 1,
@@ -493,22 +499,28 @@ generate_query_for_graph_path(RangeTblEntry *rte, const PropertyGraphDef *pgdef,
 				ChangeVarNodes((Node *) src_quals, pe->path_factor->dest_pf->factorpos + 1,
 							   pe->path_factor->src_pf->factorpos + 1, 0);
 
-				rev_edge_qual = makeBoolExpr(AND_EXPR, list_concat(src_quals, dest_quals), -1);
-				if (edge_qual)
-					edge_qual = makeBoolExpr(OR_EXPR, list_make2(edge_qual, rev_edge_qual), -1);
-				else
-					edge_qual = rev_edge_qual;
+				edge_qual = makeBoolExpr(AND_EXPR, list_concat(src_quals, dest_quals), -1);
+				qual_exprs = lappend(qual_exprs, edge_qual);
+
+				/*
+				 * When source and destination are the same vertex element,
+				 * the forward branch also matched this edge element. Exclude
+				 * self-loops here so the UNION ALL of forward and reverse
+				 * branches matches the exact semantics of (fwd OR rev)
+				 * without double-counting self-loops, while keeping the
+				 * reverse equi-join quals pushable into index scans.
+				 */
+				if (strcmp(pe->elem->src_vertex, pe->elem->dest_vertex) == 0)
+				{
+					Expr	   *fwd_qual = makeBoolExpr(AND_EXPR,
+														list_concat(copyObject(pe->src_quals),
+																	copyObject(pe->dest_quals)),
+														-1);
+
+					qual_exprs = lappend(qual_exprs,
+										 makeBoolExpr(NOT_EXPR, list_make1(fwd_qual), -1));
+				}
 			}
-
-			/*
-			 * If the given edge element does not connect the adjacent vertex
-			 * elements in this path, the path is broken. Abandon this path as
-			 * it won't return any rows.
-			 */
-			if (edge_qual == NULL)
-				return NULL;
-
-			qual_exprs = lappend(qual_exprs, edge_qual);
 		}
 		else
 			Assert(!pe->src_quals && !pe->dest_quals);
@@ -892,6 +904,14 @@ get_path_elements_for_path_factor(Oid propgraphid,
 				if (pe)
 				{
 					path_elements = lappend(path_elements, pe);
+					if (pf->kind == EDGE_PATTERN_ANY)
+					{
+						struct path_element *rev_pe = palloc_object(struct path_element);
+
+						*rev_pe = *pe;
+						rev_pe->reversed = true;
+						path_elements = lappend(path_elements, rev_pe);
+					}
 					pf_elems = lappend(pf_elems, elem);
 					found = true;
 				}
