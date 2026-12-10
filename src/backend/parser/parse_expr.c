@@ -1465,6 +1465,13 @@ transformFuncCall(ParseState *pstate, FuncCall *fn)
 	List	   *targs;
 	ListCell   *args;
 
+	/*
+	 * Reject unsupported SQL/PGQ built-in functions/predicates before
+	 * transforming arguments (which may reference bare element variables).
+	 */
+	if (pstate->p_graph_table_pstate)
+		checkGraphTableUnsupportedFuncCall(pstate, fn);
+
 	/* Transform the list of arguments ... */
 	targs = NIL;
 	foreach(args, fn->args)

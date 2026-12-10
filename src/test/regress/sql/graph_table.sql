@@ -643,4 +643,63 @@ SELECT src.vname, count(*) FROM v1 AS src
 SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS vl1) COLUMNS (src.vname)) gt FOR UPDATE OF gt;  -- not supported
 SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS vl1) COLUMNS (src.vname)) gt FOR UPDATE;  -- ignored
 
+-- Unsupported ISO SQL/PGQ syntax and functions (ERRCODE_FEATURE_NOT_SUPPORTED)
+-- Match modes (G002, G003)
+SELECT * FROM GRAPH_TABLE (g1 MATCH DIFFERENT EDGES (a)-[e]->(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH REPEATABLE ELEMENTS (a)-[e]->(b) COLUMNS (a.vname));
+-- Path modes and KEEP (G006, G010-G014)
+SELECT * FROM GRAPH_TABLE (g1 MATCH WALK (a)-[e]->(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH TRAIL (a)-[e]->(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH SIMPLE (a)-[e]->(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH ACYCLIC (a)-[e]->(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH WALK PATHS (a)-[e]->(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) KEEP TRAIL COLUMNS (a.vname));
+-- Path variables and search prefixes (G004, G015-G020)
+SELECT * FROM GRAPH_TABLE (g1 MATCH p = (a)-[e]->(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH ALL (a)-[e]->(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH ANY (a)-[e]->(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH ANY SHORTEST (a)-[e]->+(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH ALL SHORTEST (a)-[e]->*(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH SHORTEST 2 (a)-[e]->+(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH SHORTEST 2 GROUPS (a)-[e]->+(b) COLUMNS (a.vname));
+-- Path combinators and unbounded quantifiers (G030, G032, G035-G039)
+SELECT * FROM GRAPH_TABLE (g1 MATCH ((a)-[e]->(b)) |+| ((a)<-[e]-(b)) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH ((a)-[e]->(b)) | ((a)<-[e]-(b)) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) (-[e]->(b))? COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) -/ el1+ /-> (b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->*(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->+(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->{1,}(b) COLUMNS (a.vname));
+-- Extended edge patterns (G043, G045)
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)~[e]~(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)<-[e]->(b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)<->(b) COLUMNS (a.vname));
+-- Extended label expressions (G071, G072, G074, G075, G830)
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS vl1 & vl2) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS !vl1) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS %) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS (vl1 | vl2)) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a:vl1) COLUMNS (a.vname));
+-- Graph predicates (G110-G112)
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE e IS DIRECTED COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) WHERE a IS LABELED vl1 COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE a IS SOURCE OF e COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE b IS DESTINATION OF e COLUMNS (a.vname));
+-- SQL/PGQ functions and predicates (G100, G113-G115, G800-G803, G820)
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (ELEMENT_ID(a) AS eid));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE ALL_DIFFERENT(a, b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE NOT SAME(a, b) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) WHERE PROPERTY_EXISTS(a, vname) COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, MATCHNUM() AS mn));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, ELEMENT_NUMBER(a) AS en));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, PATH_LENGTH(a) AS pl));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, PATH_NAME(a) AS pn));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) COLUMNS (a.vname, BINDING_COUNT(b) AS bc));
+-- GRAPH_TABLE output clauses (G901-G903, G905, G906)
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) ONE ROW PER MATCH COLUMNS (a.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) ONE ROW PER VERTEX (v) COLUMNS (v.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) ONE ROW PER STEP (v1, e1, v2) COLUMNS (v1.vname));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a));
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) EXPORT ALL SINGLETONS);
+
 -- leave the objects behind for pg_upgrade/pg_dump tests

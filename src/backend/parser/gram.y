@@ -710,6 +710,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 %type <ival>	vertex_or_edge
 
 %type <list>	opt_graph_pattern_quantifier
+				opt_graph_table_columns_clause
 				path_pattern_list
 				path_pattern
 				path_pattern_expression
@@ -719,8 +720,9 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 				path_primary
 				opt_is_label_expression
 				label_expression
-				label_disjunction
 				label_term
+				label_factor
+				label_primary
 %type <str>		opt_colid
 
 /*
@@ -748,7 +750,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
  */
 
 /* ordinary key words in alphabetical order */
-%token <keyword> ABORT_P ABSENT ABSOLUTE_P ACCESS ACTION ADD_P ADMIN AFTER
+%token <keyword> ABORT_P ABSENT ABSOLUTE_P ACCESS ACTION ACYCLIC ADD_P ADMIN AFTER
 	AGGREGATE ALL ALSO ALTER ALWAYS ANALYSE ANALYZE AND ANY ARRAY AS ASC
 	ASENSITIVE ASSERTION ASSIGNMENT ASYMMETRIC ATOMIC AT ATTACH ATTRIBUTE AUTHORIZATION
 
@@ -766,12 +768,12 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 
 	DATA_P DATABASE DAY_P DEALLOCATE DEC DECIMAL_P DECLARE DEFAULT DEFAULTS
 	DEFERRABLE DEFERRED DEFINER DELETE_P DELIMITER DELIMITERS DEPENDS DEPTH DESC DESTINATION
-	DETACH DICTIONARY DISABLE_P DISCARD DISTINCT DO DOCUMENT_P DOMAIN_P
+	DETACH DICTIONARY DIFFERENT DIRECTED DISABLE_P DISCARD DISTINCT DO DOCUMENT_P DOMAIN_P
 	DOUBLE_P DROP
 
-	EACH EDGE ELSE EMPTY_P ENABLE_P ENCODING ENCRYPTED END_P ENFORCED ENUM_P
+	EACH EDGE EDGES ELEMENTS ELSE EMPTY_P ENABLE_P ENCODING ENCRYPTED END_P ENFORCED ENUM_P
 	ERROR_P ESCAPE EVENT EXCEPT EXCLUDE EXCLUDING EXCLUSIVE EXECUTE EXISTS
-	EXPLAIN EXPRESSION EXTENSION EXTERNAL EXTRACT
+	EXPLAIN EXPORT EXPRESSION EXTENSION EXTERNAL EXTRACT
 
 	FALSE_P FAMILY FETCH FILTER FINALIZE FIRST_P FLOAT_P FOLLOWING FOR
 	FORCE FOREIGN FORMAT FORWARD FREEZE FROM FULL FUNCTION FUNCTIONS
@@ -790,7 +792,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 
 	KEEP KEY KEYS
 
-	LABEL LANGUAGE LARGE_P LAST_P LATERAL_P
+	LABEL LABELED LANGUAGE LARGE_P LAST_P LATERAL_P
 	LEADING LEAKPROOF LEAST LEFT LEVEL LIKE LIMIT LISTEN LOAD LOCAL
 	LOCALTIME LOCALTIMESTAMP LOCATION LOCK_P LOCKED LOGGED LSN_P
 
@@ -802,11 +804,11 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 	NOT NOTHING NOTIFY NOTNULL NOWAIT NULL_P NULLIF
 	NULLS_P NUMERIC
 
-	OBJECT_P OBJECTS_P OF OFF OFFSET OIDS OLD OMIT ON ONLY OPERATOR OPTION OPTIONS OR
+	OBJECT_P OBJECTS_P OF OFF OFFSET OIDS OLD OMIT ON ONE ONLY OPERATOR OPTION OPTIONS OR
 	ORDER ORDINALITY OTHERS OUT_P OUTER_P
 	OVER OVERLAPS OVERLAY OVERRIDING OWNED OWNER
 
-	PARALLEL PARAMETER PARSER PARTIAL PARTITION PASSING PASSWORD PATH
+	PARALLEL PARAMETER PARSER PARTIAL PARTITION PASSING PASSWORD PATH PATHS PER
 	PERIOD PLACING PLAN PLANS POLICY
 	POSITION PRECEDING PRECISION PRESERVE PREPARE PREPARED PRIMARY
 	PRIOR PRIVILEGES PROCEDURAL PROCEDURE PROCEDURES PROGRAM PROPERTIES PROPERTY PUBLICATION
@@ -820,13 +822,13 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 
 	SAVEPOINT SCALAR SCHEMA SCHEMAS SCROLL SEARCH SECOND_P SECURITY SELECT
 	SEQUENCE SEQUENCES
-	SERIALIZABLE SERVER SESSION SESSION_USER SET SETS SETOF SHARE SHOW
-	SIMILAR SIMPLE SKIP SMALLINT SNAPSHOT SOME SOURCE SQL_P STABLE STANDALONE_P
-	START STATEMENT STATISTICS STDIN STDOUT STORAGE STORED STRICT_P STRING_P STRIP_P
+	SERIALIZABLE SERVER SESSION SESSION_USER SET SETS SETOF SHARE SHORTEST SHOW
+	SIMILAR SIMPLE SINGLETONS SKIP SMALLINT SNAPSHOT SOME SOURCE SQL_P STABLE STANDALONE_P
+	START STATEMENT STATISTICS STDIN STDOUT STEP STORAGE STORED STRICT_P STRING_P STRIP_P
 	SUBSCRIPTION SUBSTRING SUPPORT SYMMETRIC SYSID SYSTEM_P SYSTEM_USER
 
 	TABLE TABLES TABLESAMPLE TABLESPACE TARGET TEMP TEMPLATE TEMPORARY TEXT_P THEN
-	TIES TIME TIMESTAMP TO TRAILING TRANSACTION TRANSFORM
+	TIES TIME TIMESTAMP TO TRAIL TRAILING TRANSACTION TRANSFORM
 	TREAT TRIGGER TRIM TRUE_P
 	TRUNCATE TRUSTED TYPE_P TYPES_P
 
@@ -836,7 +838,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 	VACUUM VALID VALIDATE VALIDATOR VALUE_P VALUES VARCHAR VARIADIC VARYING
 	VERBOSE VERSION_P VERTEX VIEW VIEWS VIRTUAL VOLATILE
 
-	WAIT WHEN WHERE WHITESPACE_P WINDOW WITH WITHIN WITHOUT WORK WRAPPER WRITE
+	WAIT WALK WHEN WHERE WHITESPACE_P WINDOW WITH WITHIN WITHOUT WORK WRAPPER WRITE
 
 	XML_P XMLATTRIBUTES XMLCONCAT XMLELEMENT XMLEXISTS XMLFOREST XMLNAMESPACES
 	XMLPARSE XMLPI XMLROOT XMLSERIALIZE XMLTABLE
@@ -9530,6 +9532,15 @@ vertex_table_definition: qualified_name opt_propgraph_table_alias opt_graph_tabl
 
 					$$ = (Node *) n;
 				}
+			| select_with_parens opt_propgraph_table_alias opt_graph_table_key_clause
+				opt_element_table_label_and_properties
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("subquery as vertex table is not supported"),
+							 parser_errposition(@1)));
+					$$ = NULL;
+				}
 		;
 
 opt_propgraph_table_alias:
@@ -9580,6 +9591,15 @@ edge_table_definition: qualified_name opt_propgraph_table_alias opt_graph_table_
 					n->location = @1;
 
 					$$ = (Node *) n;
+				}
+			| select_with_parens opt_propgraph_table_alias opt_graph_table_key_clause
+				source_vertex_table destination_vertex_table opt_element_table_label_and_properties
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("subquery as edge table is not supported"),
+							 parser_errposition(@1)));
+					$$ = NULL;
 				}
 		;
 
@@ -9654,6 +9674,14 @@ element_table_properties:
 					pr->location = @1;
 
 					$$ = (Node *) pr;
+				}
+			| PROPERTIES ALL COLUMNS EXCEPT '(' columnList ')'
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("PROPERTIES ALL COLUMNS EXCEPT is not supported"),
+							 parser_errposition(@4)));
+					$$ = NULL;
 				}
 			| PROPERTIES '(' labeled_expr_list ')'
 				{
@@ -14434,14 +14462,24 @@ table_ref:	relation_expr opt_alias_clause
 					n->alias = $3;
 					$$ = (Node *) n;
 				}
-			| GRAPH_TABLE '(' qualified_name MATCH graph_pattern COLUMNS '(' labeled_expr_list ')' ')' opt_alias_clause
+			| GRAPH_TABLE '(' qualified_name MATCH graph_pattern
+				opt_graph_table_rows_per_match
+				opt_graph_table_columns_clause
+				opt_graph_table_export_clause
+				')' opt_alias_clause
 				{
 					RangeGraphTable *n = makeNode(RangeGraphTable);
 
+					if ($7 == NIL)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("omitting COLUMNS clause in GRAPH_TABLE is not supported"),
+								 parser_errposition(@1)));
+
 					n->graph_name = $3;
 					n->graph_pattern = castNode(GraphPattern, $5);
-					n->columns = $8;
-					n->alias = $11;
+					n->columns = $7;
+					n->alias = $10;
 					n->location = @1;
 					$$ = (Node *) n;
 				}
@@ -16292,6 +16330,70 @@ a_expr:		c_expr									{ $$ = $1; }
 					JsonFormat *format = makeJsonFormat(JS_FORMAT_DEFAULT, JS_ENC_DEFAULT, -1);
 
 					$$ = makeNotExpr(makeJsonIsPredicate($1, format, $4, $5, InvalidOid, @1), @1);
+				}
+			| a_expr IS DIRECTED								%prec IS
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("IS DIRECTED predicate is not supported"),
+							 parser_errposition(@2)));
+					$$ = NULL;
+				}
+			| a_expr IS NOT DIRECTED							%prec IS
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("IS DIRECTED predicate is not supported"),
+							 parser_errposition(@2)));
+					$$ = NULL;
+				}
+			| a_expr IS LABELED label_factor					%prec IS
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("IS LABELED predicate is not supported"),
+							 parser_errposition(@2)));
+					$$ = NULL;
+				}
+			| a_expr IS NOT LABELED label_factor				%prec IS
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("IS LABELED predicate is not supported"),
+							 parser_errposition(@2)));
+					$$ = NULL;
+				}
+			| a_expr IS SOURCE OF a_expr						%prec IS
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("IS SOURCE OF predicate is not supported"),
+							 parser_errposition(@2)));
+					$$ = NULL;
+				}
+			| a_expr IS NOT SOURCE OF a_expr					%prec IS
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("IS SOURCE OF predicate is not supported"),
+							 parser_errposition(@2)));
+					$$ = NULL;
+				}
+			| a_expr IS DESTINATION OF a_expr					%prec IS
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("IS DESTINATION OF predicate is not supported"),
+							 parser_errposition(@2)));
+					$$ = NULL;
+				}
+			| a_expr IS NOT DESTINATION OF a_expr				%prec IS
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("IS DESTINATION OF predicate is not supported"),
+							 parser_errposition(@2)));
+					$$ = NULL;
 				}
 			/*
 			 * Required by SQL/JSON, but there are conflicts
@@ -18155,15 +18257,98 @@ json_array_aggregate_order_by_clause_opt:
  *
  *****************************************************************************/
 
+opt_graph_table_rows_per_match:
+			ONE ROW PER MATCH
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("ONE ROW PER MATCH clause is not supported"),
+							 parser_errposition(@1)));
+				}
+			| ONE ROW PER VERTEX '(' ColId ')'
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("ONE ROW PER VERTEX clause is not supported"),
+							 parser_errposition(@1)));
+				}
+			| ONE ROW PER STEP '(' ColId ',' ColId ',' ColId ')'
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("ONE ROW PER STEP clause is not supported"),
+							 parser_errposition(@1)));
+				}
+			| /*EMPTY*/
+		;
+
+opt_graph_table_columns_clause:
+			COLUMNS '(' labeled_expr_list ')'		{ $$ = $3; }
+			| /*EMPTY*/								{ $$ = NIL; }
+		;
+
+opt_graph_table_export_clause:
+			EXPORT ALL SINGLETONS
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("EXPORT clause is not supported"),
+							 parser_errposition(@1)));
+				}
+			| EXPORT NO SINGLETONS
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("EXPORT clause is not supported"),
+							 parser_errposition(@1)));
+				}
+			| /*EMPTY*/
+		;
+
 graph_pattern:
-			path_pattern_list where_clause
+			path_pattern_list opt_graph_pattern_keep_clause where_clause
 				{
 					GraphPattern *gp = makeNode(GraphPattern);
 
 					gp->path_pattern_list = $1;
-					gp->whereClause = $2;
+					gp->whereClause = $3;
 					$$ = (Node *) gp;
 				}
+			| DIFFERENT EDGES path_pattern_list opt_graph_pattern_keep_clause where_clause
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("DIFFERENT EDGES match mode is not supported"),
+							 parser_errposition(@1)));
+					$$ = NULL;
+				}
+			| DIFFERENT EDGE path_pattern_list opt_graph_pattern_keep_clause where_clause
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("DIFFERENT EDGES match mode is not supported"),
+							 parser_errposition(@1)));
+					$$ = NULL;
+				}
+			| REPEATABLE ELEMENTS path_pattern_list opt_graph_pattern_keep_clause where_clause
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("explicit REPEATABLE ELEMENTS match mode is not supported"),
+							 parser_errposition(@1)));
+					$$ = NULL;
+				}
+		;
+
+opt_graph_pattern_keep_clause:
+			KEEP path_mode_prefix
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("KEEP clause is not supported"),
+							 parser_errposition(@1)));
+				}
+			| /*EMPTY*/
 		;
 
 path_pattern_list:
@@ -18173,6 +18358,73 @@ path_pattern_list:
 
 path_pattern:
 			path_pattern_expression					{ $$ = $1; }
+			| path_pattern_prefix path_pattern_expression
+				{
+					$$ = $2;
+				}
+			| ColId '=' opt_path_pattern_prefix path_pattern_expression
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("path variable is not supported"),
+							 parser_errposition(@1)));
+					$$ = NULL;
+				}
+		;
+
+opt_path_pattern_prefix:
+			path_pattern_prefix
+			| /*EMPTY*/
+		;
+
+path_pattern_prefix:
+			path_mode_prefix
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("path mode prefix is not supported"),
+							 parser_errposition(@1)));
+				}
+			| path_search_prefix
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("path search prefix is not supported"),
+							 parser_errposition(@1)));
+				}
+		;
+
+opt_path_mode_prefix:
+			path_mode_prefix
+			| /*EMPTY*/
+		;
+
+path_mode_prefix:
+			path_mode opt_path_or_paths
+		;
+
+path_mode:
+			WALK
+			| TRAIL
+			| SIMPLE
+			| ACYCLIC
+		;
+
+opt_path_or_paths:
+			PATH
+			| PATHS
+			| /*EMPTY*/
+		;
+
+path_search_prefix:
+			ALL opt_path_mode_prefix
+			| ANY opt_path_mode_prefix
+			| ANY Iconst opt_path_mode_prefix
+			| ALL SHORTEST opt_path_mode_prefix
+			| ANY SHORTEST opt_path_mode_prefix
+			| SHORTEST Iconst opt_path_mode_prefix
+			| SHORTEST Iconst GROUPS opt_path_mode_prefix
+			| SHORTEST Iconst GROUP_P opt_path_mode_prefix
 		;
 
 /*
@@ -18181,8 +18433,14 @@ path_pattern:
 
 path_pattern_expression:
 			path_term								{ $$ = $1; }
-			/* | path_multiset_alternation */
-			/* | path_pattern_union */
+			| path_pattern_expression '|' path_term
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("path pattern union is not supported"),
+							 parser_errposition(@2)));
+					$$ = NIL;
+				}
 		;
 
 path_term:
@@ -18227,6 +18485,23 @@ path_primary:
 
 					$$ = (Node *) gep;
 				}
+			/* full edge pointing left-or-right: <-[ xxx ]-> */
+			| '<' '-' '[' opt_colid opt_is_label_expression where_clause ']' RIGHT_ARROW
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("left-or-right edge pattern is not supported"),
+							 parser_errposition(@1)));
+					$$ = NULL;
+				}
+			| '<' '-' '[' opt_colid opt_is_label_expression where_clause ']' '-' '>'
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("left-or-right edge pattern is not supported"),
+							 parser_errposition(@1)));
+					$$ = NULL;
+				}
 			/* full edge pointing right: -[ xxx ]-> */
 			| '-' '[' opt_colid opt_is_label_expression where_clause ']' '-' '>'
 				{
@@ -18265,6 +18540,66 @@ path_primary:
 
 					$$ = (Node *) gep;
 				}
+			/* full edge with fused quantifier operator: -[ xxx ]->* or -[ xxx ]-* */
+			| '-' '[' opt_colid opt_is_label_expression where_clause ']' Op
+				{
+					if (strcmp($7, "->*") == 0 || strcmp($7, "-*") == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("element pattern quantifier is not supported"),
+								 parser_errposition(@7)));
+					else
+						ereport(ERROR,
+								(errcode(ERRCODE_SYNTAX_ERROR),
+								 errmsg("syntax error at or near \"%s\"", $7),
+								 parser_errposition(@7)));
+					$$ = NULL;
+				}
+			/* full undirected edge: ~[ xxx ]~ */
+			| Op '[' opt_colid opt_is_label_expression where_clause ']' Op
+				{
+					if (strcmp($1, "~") == 0 && strcmp($7, "~") == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("undirected edge pattern is not supported"),
+								 parser_errposition(@1)));
+					else
+						ereport(ERROR,
+								(errcode(ERRCODE_SYNTAX_ERROR),
+								 errmsg("syntax error at or near \"%s\"", $1),
+								 parser_errposition(@1)));
+					$$ = NULL;
+				}
+			/* simplified path pattern expression: -/ ... /-> or -/ ... /- */
+			| Op simplified_path_contents Op
+				{
+					if ((strcmp($1, "-/") == 0 || strcmp($1, "~/") == 0) &&
+						(strcmp($3, "/->") == 0 || strcmp($3, "/~") == 0))
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("simplified path pattern expression is not supported"),
+								 parser_errposition(@1)));
+					else
+						ereport(ERROR,
+								(errcode(ERRCODE_SYNTAX_ERROR),
+								 errmsg("syntax error at or near \"%s\"", $1),
+								 parser_errposition(@1)));
+					$$ = NULL;
+				}
+			| Op simplified_path_contents '/' '-'
+				{
+					if (strcmp($1, "-/") == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("simplified path pattern expression is not supported"),
+								 parser_errposition(@1)));
+					else
+						ereport(ERROR,
+								(errcode(ERRCODE_SYNTAX_ERROR),
+								 errmsg("syntax error at or near \"%s\"", $1),
+								 parser_errposition(@1)));
+					$$ = NULL;
+				}
 			/* abbreviated edge patterns */
 			| '<' '-'
 				{
@@ -18274,6 +18609,20 @@ path_primary:
 					gep->location = @1;
 
 					$$ = (Node *) gep;
+				}
+			| '<' Op
+				{
+					if (strcmp($2, "-*") == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("element pattern quantifier is not supported"),
+								 parser_errposition(@1)));
+					else
+						ereport(ERROR,
+								(errcode(ERRCODE_SYNTAX_ERROR),
+								 errmsg("syntax error at or near \"%s\"", $2),
+								 parser_errposition(@2)));
+					$$ = NULL;
 				}
 			| '-' '>'
 				{
@@ -18302,6 +18651,45 @@ path_primary:
 
 					$$ = (Node *) gep;
 				}
+			/*
+			 * Unsupported SQL/PGQ operator tokens inside path patterns:
+			 * |+| (multiset alternation), ? (optional), <-> (left-or-right),
+			 * ~ (undirected), ->* / -* (fused edge + quantifier).
+			 */
+			| Op
+				{
+					if (strcmp($1, "|+|") == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("path multiset alternation is not supported"),
+								 parser_errposition(@1)));
+					else if (strcmp($1, "?") == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("optional path pattern quantifier is not supported"),
+								 parser_errposition(@1)));
+					else if (strcmp($1, "<->") == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("left-or-right edge pattern is not supported"),
+								 parser_errposition(@1)));
+					else if (strcmp($1, "~") == 0 || strcmp($1, "<~") == 0 || strcmp($1, "~>") == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("undirected edge pattern is not supported"),
+								 parser_errposition(@1)));
+					else if (strcmp($1, "->*") == 0 || strcmp($1, "-*") == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("element pattern quantifier is not supported"),
+								 parser_errposition(@1)));
+					else
+						ereport(ERROR,
+								(errcode(ERRCODE_SYNTAX_ERROR),
+								 errmsg("syntax error at or near \"%s\"", $1),
+								 parser_errposition(@1)));
+					$$ = NULL;
+				}
 			| '(' path_pattern_expression where_clause ')'
 				{
 					GraphElementPattern *gep = makeNode(GraphElementPattern);
@@ -18315,6 +18703,18 @@ path_primary:
 				}
 		;
 
+simplified_path_contents:
+			IDENT
+			| simplified_path_contents simplified_path_atom
+		;
+
+simplified_path_atom:
+			IDENT
+			| '+'
+			| '*'
+			| '|'
+		;
+
 opt_colid:
 			ColId			{ $$ = $1; }
 			| /*EMPTY*/		{ $$ = NULL; }
@@ -18322,6 +18722,14 @@ opt_colid:
 
 opt_is_label_expression:
 			IS label_expression		{ $$ = $2; }
+			| ':' label_expression
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("colon syntax in label expression is not supported"),
+							 parser_errposition(@1)));
+					$$ = NULL;
+				}
 			| /*EMPTY*/				{ $$ = NULL; }
 		;
 
@@ -18332,7 +18740,10 @@ opt_is_label_expression:
 opt_graph_pattern_quantifier:
 			'{' Iconst '}'					{ $$ = list_make2_int($2, $2); }
 			| '{' ',' Iconst '}'			{ $$ = list_make2_int(0, $3); }
+			| '{' Iconst ',' '}'			{ $$ = list_make2_int($2, -1); }
 			| '{' Iconst ',' Iconst '}'		{ $$ = list_make2_int($2, $4); }
+			| '*'							{ $$ = list_make2_int(0, -1); }
+			| '+'							{ $$ = list_make2_int(1, -1); }
 			| /*EMPTY*/						{ $$ = NULL; }
 		;
 
@@ -18342,17 +18753,65 @@ opt_graph_pattern_quantifier:
 
 label_expression:
 			label_term
-			| label_disjunction
-		;
-
-label_disjunction:
-			label_expression '|' label_term
+			| label_expression '|' label_term
 				{ $$ = makeOrExpr($1, $3, @2); }
 		;
 
 label_term:
+			label_factor
+			| label_term Op label_factor
+				{
+					if (strcmp($2, "&") == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("label conjunction is not supported"),
+								 parser_errposition(@2)));
+					else
+						ereport(ERROR,
+								(errcode(ERRCODE_SYNTAX_ERROR),
+								 errmsg("syntax error at or near \"%s\"", $2),
+								 parser_errposition(@2)));
+					$$ = NULL;
+				}
+		;
+
+label_factor:
+			label_primary
+			| Op label_factor
+				{
+					if (strcmp($1, "!") == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("label negation is not supported"),
+								 parser_errposition(@1)));
+					else
+						ereport(ERROR,
+								(errcode(ERRCODE_SYNTAX_ERROR),
+								 errmsg("syntax error at or near \"%s\"", $1),
+								 parser_errposition(@1)));
+					$$ = NULL;
+				}
+		;
+
+label_primary:
 			name
 				{ $$ = makeColumnRef($1, NIL, @1, yyscanner); }
+			| '%'
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("wildcard label expression is not supported"),
+							 parser_errposition(@1)));
+					$$ = NULL;
+				}
+			| '(' label_expression ')'
+				{
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("parenthesized label expression is not supported"),
+							 parser_errposition(@1)));
+					$$ = NULL;
+				}
 		;
 
 
@@ -18811,6 +19270,7 @@ unreserved_keyword:
 			| ABSOLUTE_P
 			| ACCESS
 			| ACTION
+			| ACYCLIC
 			| ADD_P
 			| ADMIN
 			| AFTER
@@ -18879,6 +19339,8 @@ unreserved_keyword:
 			| DESTINATION
 			| DETACH
 			| DICTIONARY
+			| DIFFERENT
+			| DIRECTED
 			| DISABLE_P
 			| DISCARD
 			| DOCUMENT_P
@@ -18887,6 +19349,8 @@ unreserved_keyword:
 			| DROP
 			| EACH
 			| EDGE
+			| EDGES
+			| ELEMENTS
 			| EMPTY_P
 			| ENABLE_P
 			| ENCODING
@@ -18901,6 +19365,7 @@ unreserved_keyword:
 			| EXCLUSIVE
 			| EXECUTE
 			| EXPLAIN
+			| EXPORT
 			| EXPRESSION
 			| EXTENSION
 			| EXTERNAL
@@ -18949,6 +19414,7 @@ unreserved_keyword:
 			| KEY
 			| KEYS
 			| LABEL
+			| LABELED
 			| LANGUAGE
 			| LARGE_P
 			| LAST_P
@@ -18997,6 +19463,7 @@ unreserved_keyword:
 			| OIDS
 			| OLD
 			| OMIT
+			| ONE
 			| OPERATOR
 			| OPTION
 			| OPTIONS
@@ -19014,6 +19481,8 @@ unreserved_keyword:
 			| PASSING
 			| PASSWORD
 			| PATH
+			| PATHS
+			| PER
 			| PERIOD
 			| PLAN
 			| PLANS
@@ -19079,8 +19548,10 @@ unreserved_keyword:
 			| SET
 			| SETS
 			| SHARE
+			| SHORTEST
 			| SHOW
 			| SIMPLE
+			| SINGLETONS
 			| SKIP
 			| SNAPSHOT
 			| SOURCE
@@ -19092,6 +19563,7 @@ unreserved_keyword:
 			| STATISTICS
 			| STDIN
 			| STDOUT
+			| STEP
 			| STORAGE
 			| STORED
 			| STRICT_P
@@ -19109,6 +19581,7 @@ unreserved_keyword:
 			| TEMPORARY
 			| TEXT_P
 			| TIES
+			| TRAIL
 			| TRANSACTION
 			| TRANSFORM
 			| TRIGGER
@@ -19139,6 +19612,7 @@ unreserved_keyword:
 			| VIRTUAL
 			| VOLATILE
 			| WAIT
+			| WALK
 			| WHITESPACE_P
 			| WITHIN
 			| WITHOUT
@@ -19366,6 +19840,7 @@ bare_label_keyword:
 			| ABSOLUTE_P
 			| ACCESS
 			| ACTION
+			| ACYCLIC
 			| ADD_P
 			| ADMIN
 			| AFTER
@@ -19469,6 +19944,8 @@ bare_label_keyword:
 			| DESTINATION
 			| DETACH
 			| DICTIONARY
+			| DIFFERENT
+			| DIRECTED
 			| DISABLE_P
 			| DISCARD
 			| DISTINCT
@@ -19479,6 +19956,8 @@ bare_label_keyword:
 			| DROP
 			| EACH
 			| EDGE
+			| EDGES
+			| ELEMENTS
 			| ELSE
 			| EMPTY_P
 			| ENABLE_P
@@ -19496,6 +19975,7 @@ bare_label_keyword:
 			| EXECUTE
 			| EXISTS
 			| EXPLAIN
+			| EXPORT
 			| EXPRESSION
 			| EXTENSION
 			| EXTERNAL
@@ -19571,6 +20051,7 @@ bare_label_keyword:
 			| KEY
 			| KEYS
 			| LABEL
+			| LABELED
 			| LANGUAGE
 			| LARGE_P
 			| LAST_P
@@ -19634,6 +20115,7 @@ bare_label_keyword:
 			| OIDS
 			| OLD
 			| OMIT
+			| ONE
 			| ONLY
 			| OPERATOR
 			| OPTION
@@ -19655,6 +20137,8 @@ bare_label_keyword:
 			| PASSING
 			| PASSWORD
 			| PATH
+			| PATHS
+			| PER
 			| PERIOD
 			| PLACING
 			| PLAN
@@ -19728,9 +20212,11 @@ bare_label_keyword:
 			| SETOF
 			| SETS
 			| SHARE
+			| SHORTEST
 			| SHOW
 			| SIMILAR
 			| SIMPLE
+			| SINGLETONS
 			| SKIP
 			| SMALLINT
 			| SNAPSHOT
@@ -19744,6 +20230,7 @@ bare_label_keyword:
 			| STATISTICS
 			| STDIN
 			| STDOUT
+			| STEP
 			| STORAGE
 			| STORED
 			| STRICT_P
@@ -19769,6 +20256,7 @@ bare_label_keyword:
 			| TIES
 			| TIME
 			| TIMESTAMP
+			| TRAIL
 			| TRAILING
 			| TRANSACTION
 			| TRANSFORM
@@ -19809,6 +20297,7 @@ bare_label_keyword:
 			| VIRTUAL
 			| VOLATILE
 			| WAIT
+			| WALK
 			| WHEN
 			| WHITESPACE_P
 			| WORK

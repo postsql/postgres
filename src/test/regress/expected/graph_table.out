@@ -96,9 +96,9 @@ LINE 1: ...mers WHERE c.address = 'US')-[IS customer_orders] COLUMNS (c...
 SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers), (o IS orders) COLUMNS (c.name AS customer_name));  -- error
 ERROR:  multiple path patterns in one GRAPH_TABLE clause not supported
 SELECT * FROM GRAPH_TABLE (myshop MATCH COLUMNS (1 AS col));  -- error, empty match clause
-ERROR:  syntax error at or near "COLUMNS"
+ERROR:  syntax error at or near "("
 LINE 1: SELECT * FROM GRAPH_TABLE (myshop MATCH COLUMNS (1 AS col));
-                                                ^
+                                                        ^
 SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers)->{1,2}(o IS orders) COLUMNS (c.name AS customer_name));  -- error
 ERROR:  element pattern quantifier is not supported
 SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.name) COLUMNS (c.name AS customer_name));  -- error, WHERE must yield boolean
@@ -1147,4 +1147,202 @@ SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS vl1) COLUMNS (src.vname)) gt FOR UPD
  v13
 (3 rows)
 
+-- Unsupported ISO SQL/PGQ syntax and functions (ERRCODE_FEATURE_NOT_SUPPORTED)
+-- Match modes (G002, G003)
+SELECT * FROM GRAPH_TABLE (g1 MATCH DIFFERENT EDGES (a)-[e]->(b) COLUMNS (a.vname));
+ERROR:  DIFFERENT EDGES match mode is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH DIFFERENT EDGES (a)-[e]-...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH REPEATABLE ELEMENTS (a)-[e]->(b) COLUMNS (a.vname));
+ERROR:  explicit REPEATABLE ELEMENTS match mode is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH REPEATABLE ELEMENTS (a)-...
+                                            ^
+-- Path modes and KEEP (G006, G010-G014)
+SELECT * FROM GRAPH_TABLE (g1 MATCH WALK (a)-[e]->(b) COLUMNS (a.vname));
+ERROR:  path mode prefix is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH WALK (a)-[e]->(b) COLUMN...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH TRAIL (a)-[e]->(b) COLUMNS (a.vname));
+ERROR:  path mode prefix is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH TRAIL (a)-[e]->(b) COLUM...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH SIMPLE (a)-[e]->(b) COLUMNS (a.vname));
+ERROR:  path mode prefix is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH SIMPLE (a)-[e]->(b) COLU...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH ACYCLIC (a)-[e]->(b) COLUMNS (a.vname));
+ERROR:  path mode prefix is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH ACYCLIC (a)-[e]->(b) COL...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH WALK PATHS (a)-[e]->(b) COLUMNS (a.vname));
+ERROR:  path mode prefix is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH WALK PATHS (a)-[e]->(b) ...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) KEEP TRAIL COLUMNS (a.vname));
+ERROR:  KEEP clause is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) KEEP TRAIL ...
+                                                         ^
+-- Path variables and search prefixes (G004, G015-G020)
+SELECT * FROM GRAPH_TABLE (g1 MATCH p = (a)-[e]->(b) COLUMNS (a.vname));
+ERROR:  path variable is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH p = (a)-[e]->(b) COLUMNS...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH ALL (a)-[e]->(b) COLUMNS (a.vname));
+ERROR:  path search prefix is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH ALL (a)-[e]->(b) COLUMNS...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH ANY (a)-[e]->(b) COLUMNS (a.vname));
+ERROR:  path search prefix is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH ANY (a)-[e]->(b) COLUMNS...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH ANY SHORTEST (a)-[e]->+(b) COLUMNS (a.vname));
+ERROR:  path search prefix is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH ANY SHORTEST (a)-[e]->+(...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH ALL SHORTEST (a)-[e]->*(b) COLUMNS (a.vname));
+ERROR:  path search prefix is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH ALL SHORTEST (a)-[e]->*(...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH SHORTEST 2 (a)-[e]->+(b) COLUMNS (a.vname));
+ERROR:  path search prefix is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH SHORTEST 2 (a)-[e]->+(b)...
+                                            ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH SHORTEST 2 GROUPS (a)-[e]->+(b) COLUMNS (a.vname));
+ERROR:  path search prefix is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH SHORTEST 2 GROUPS (a)-[e...
+                                            ^
+-- Path combinators and unbounded quantifiers (G030, G032, G035-G039)
+SELECT * FROM GRAPH_TABLE (g1 MATCH ((a)-[e]->(b)) |+| ((a)<-[e]-(b)) COLUMNS (a.vname));
+ERROR:  path multiset alternation is not supported
+LINE 1: ...ELECT * FROM GRAPH_TABLE (g1 MATCH ((a)-[e]->(b)) |+| ((a)<-...
+                                                             ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH ((a)-[e]->(b)) | ((a)<-[e]-(b)) COLUMNS (a.vname));
+ERROR:  path pattern union is not supported
+LINE 1: ...ELECT * FROM GRAPH_TABLE (g1 MATCH ((a)-[e]->(b)) | ((a)<-[e...
+                                                             ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) (-[e]->(b))? COLUMNS (a.vname));
+ERROR:  optional path pattern quantifier is not supported
+LINE 1: ...ELECT * FROM GRAPH_TABLE (g1 MATCH (a) (-[e]->(b))? COLUMNS ...
+                                                             ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) -/ el1+ /-> (b) COLUMNS (a.vname));
+ERROR:  simplified path pattern expression is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a) -/ el1+ /-> (b) COLU...
+                                                ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->*(b) COLUMNS (a.vname));
+ERROR:  element pattern quantifier is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->*(b) COLUMNS (a...
+                                                   ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->+(b) COLUMNS (a.vname));
+ERROR:  element pattern quantifier is not supported
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->{1,}(b) COLUMNS (a.vname));
+ERROR:  element pattern quantifier is not supported
+-- Extended edge patterns (G043, G045)
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)~[e]~(b) COLUMNS (a.vname));
+ERROR:  undirected edge pattern is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a)~[e]~(b) COLUMNS (a.v...
+                                               ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)<-[e]->(b) COLUMNS (a.vname));
+ERROR:  left-or-right edge pattern is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a)<-[e]->(b) COLUMNS (a...
+                                               ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)<->(b) COLUMNS (a.vname));
+ERROR:  left-or-right edge pattern is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a)<->(b) COLUMNS (a.vna...
+                                               ^
+-- Extended label expressions (G071, G072, G074, G075, G830)
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS vl1 & vl2) COLUMNS (a.vname));
+ERROR:  label conjunction is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS vl1 & vl2) COLUMNS...
+                                                      ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS !vl1) COLUMNS (a.vname));
+ERROR:  label negation is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS !vl1) COLUMNS (a.v...
+                                                  ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS %) COLUMNS (a.vname));
+ERROR:  wildcard label expression is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS %) COLUMNS (a.vnam...
+                                                  ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS (vl1 | vl2)) COLUMNS (a.vname));
+ERROR:  parenthesized label expression is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS (vl1 | vl2)) COLUM...
+                                                  ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a:vl1) COLUMNS (a.vname));
+ERROR:  colon syntax in label expression is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a:vl1) COLUMNS (a.vname...
+                                              ^
+-- Graph predicates (G110-G112)
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE e IS DIRECTED COLUMNS (a.vname));
+ERROR:  IS DIRECTED predicate is not supported
+LINE 1: ...* FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE e IS DIRECTE...
+                                                             ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) WHERE a IS LABELED vl1 COLUMNS (a.vname));
+ERROR:  IS LABELED predicate is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a) WHERE a IS LABELED v...
+                                                        ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE a IS SOURCE OF e COLUMNS (a.vname));
+ERROR:  IS SOURCE OF predicate is not supported
+LINE 1: ...* FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE a IS SOURCE ...
+                                                             ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE b IS DESTINATION OF e COLUMNS (a.vname));
+ERROR:  IS DESTINATION OF predicate is not supported
+LINE 1: ...* FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE b IS DESTINA...
+                                                             ^
+-- SQL/PGQ functions and predicates (G100, G113-G115, G800-G803, G820)
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (ELEMENT_ID(a) AS eid));
+ERROR:  SQL/PGQ function "element_id" is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (ELEMENT_ID(...
+                                                         ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE ALL_DIFFERENT(a, b) COLUMNS (a.vname));
+ERROR:  SQL/PGQ function "all_different" is not supported
+LINE 1: ...T * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE ALL_DIFFER...
+                                                             ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE NOT SAME(a, b) COLUMNS (a.vname));
+ERROR:  SQL/PGQ function "same" is not supported
+LINE 1: ...FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) WHERE NOT SAME(a, b)...
+                                                             ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) WHERE PROPERTY_EXISTS(a, vname) COLUMNS (a.vname));
+ERROR:  SQL/PGQ function "property_exists" is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a) WHERE PROPERTY_EXIST...
+                                                      ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, MATCHNUM() AS mn));
+ERROR:  SQL/PGQ function "matchnum" is not supported
+LINE 1: ... FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, MATCHNUM()...
+                                                             ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, ELEMENT_NUMBER(a) AS en));
+ERROR:  SQL/PGQ function "element_number" is not supported
+LINE 1: ... FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, ELEMENT_NU...
+                                                             ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, PATH_LENGTH(a) AS pl));
+ERROR:  SQL/PGQ function "path_length" is not supported
+LINE 1: ... FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, PATH_LENGT...
+                                                             ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, PATH_NAME(a) AS pn));
+ERROR:  SQL/PGQ function "path_name" is not supported
+LINE 1: ... FROM GRAPH_TABLE (g1 MATCH (a) COLUMNS (a.vname, PATH_NAME(...
+                                                             ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) COLUMNS (a.vname, BINDING_COUNT(b) AS bc));
+ERROR:  SQL/PGQ function "binding_count" is not supported
+LINE 1: ...PH_TABLE (g1 MATCH (a)-[e]->(b) COLUMNS (a.vname, BINDING_CO...
+                                                             ^
+-- GRAPH_TABLE output clauses (G901-G903, G905, G906)
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) ONE ROW PER MATCH COLUMNS (a.vname));
+ERROR:  ONE ROW PER MATCH clause is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) ONE ROW PER...
+                                                         ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) ONE ROW PER VERTEX (v) COLUMNS (v.vname));
+ERROR:  ONE ROW PER VERTEX clause is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) ONE ROW PER...
+                                                         ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) ONE ROW PER STEP (v1, e1, v2) COLUMNS (v1.vname));
+ERROR:  ONE ROW PER STEP clause is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[e]->(b) ONE ROW PER...
+                                                         ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a));
+ERROR:  omitting COLUMNS clause in GRAPH_TABLE is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a));
+                      ^
+SELECT * FROM GRAPH_TABLE (g1 MATCH (a) EXPORT ALL SINGLETONS);
+ERROR:  EXPORT clause is not supported
+LINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH (a) EXPORT ALL SINGLETON...
+                                                ^
 -- leave the objects behind for pg_upgrade/pg_dump tests

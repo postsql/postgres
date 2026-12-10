@@ -421,6 +421,11 @@ ALTER TABLE ev_v_renamed DROP COLUMN label_text;  -- error (RESTRICT)
 ALTER TABLE ev_v_renamed DROP COLUMN label_text CASCADE;
 DROP TABLE ev_v_renamed;
 
+-- unsupported ISO SQL/PGQ DDL features (ERRCODE_FEATURE_NOT_SUPPORTED)
+CREATE PROPERTY GRAPH g_unsup_subq_v VERTEX TABLES ((SELECT a FROM t1) AS v KEY (a));
+CREATE PROPERTY GRAPH g_unsup_subq_e VERTEX TABLES (t1 KEY (a)) EDGE TABLES ((SELECT a FROM t1) AS e SOURCE KEY (a) REFERENCES t1 (a) DESTINATION KEY (a) REFERENCES t1 (a));
+CREATE PROPERTY GRAPH g_unsup_except VERTEX TABLES (t1 KEY (a) PROPERTIES ALL COLUMNS EXCEPT (b));
+
 DROP ROLE regress_graph_user1, regress_graph_user2;
 
 -- leave remaining objects behind for pg_upgrade/pg_dump tests

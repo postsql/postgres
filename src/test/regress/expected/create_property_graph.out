@@ -976,5 +976,18 @@ HINT:  Use DROP ... CASCADE to drop the dependent objects too.
 ALTER TABLE ev_v_renamed DROP COLUMN label_text CASCADE;
 NOTICE:  drop cascades to property graph ev_g
 DROP TABLE ev_v_renamed;
+-- unsupported ISO SQL/PGQ DDL features (ERRCODE_FEATURE_NOT_SUPPORTED)
+CREATE PROPERTY GRAPH g_unsup_subq_v VERTEX TABLES ((SELECT a FROM t1) AS v KEY (a));
+ERROR:  subquery as vertex table is not supported
+LINE 1: ...EATE PROPERTY GRAPH g_unsup_subq_v VERTEX TABLES ((SELECT a ...
+                                                             ^
+CREATE PROPERTY GRAPH g_unsup_subq_e VERTEX TABLES (t1 KEY (a)) EDGE TABLES ((SELECT a FROM t1) AS e SOURCE KEY (a) REFERENCES t1 (a) DESTINATION KEY (a) REFERENCES t1 (a));
+ERROR:  subquery as edge table is not supported
+LINE 1: ...up_subq_e VERTEX TABLES (t1 KEY (a)) EDGE TABLES ((SELECT a ...
+                                                             ^
+CREATE PROPERTY GRAPH g_unsup_except VERTEX TABLES (t1 KEY (a) PROPERTIES ALL COLUMNS EXCEPT (b));
+ERROR:  PROPERTIES ALL COLUMNS EXCEPT is not supported
+LINE 1: ... VERTEX TABLES (t1 KEY (a) PROPERTIES ALL COLUMNS EXCEPT (b)...
+                                                             ^
 DROP ROLE regress_graph_user1, regress_graph_user2;
 -- leave remaining objects behind for pg_upgrade/pg_dump tests

@@ -150,6 +150,40 @@ transformGraphTablePropertyRef(ParseState *pstate, ColumnRef *cref)
 }
 
 /*
+ * Check if a function call inside GRAPH_TABLE invokes an ISO SQL/PGQ
+ * built-in function or predicate that is not yet implemented, and if so,
+ * report ERRCODE_FEATURE_NOT_SUPPORTED before argument transformation
+ * attempts to resolve bare element variables as table columns.
+ */
+void
+checkGraphTableUnsupportedFuncCall(ParseState *pstate, FuncCall *fn)
+{
+	const char *funcname;
+
+	if (!pstate->p_graph_table_pstate)
+		return;
+
+	if (list_length(fn->funcname) != 1)
+		return;
+
+	funcname = strVal(linitial(fn->funcname));
+
+	if (strcmp(funcname, "element_id") == 0 ||
+		strcmp(funcname, "all_different") == 0 ||
+		strcmp(funcname, "same") == 0 ||
+		strcmp(funcname, "property_exists") == 0 ||
+		strcmp(funcname, "matchnum") == 0 ||
+		strcmp(funcname, "element_number") == 0 ||
+		strcmp(funcname, "path_length") == 0 ||
+		strcmp(funcname, "path_name") == 0 ||
+		strcmp(funcname, "binding_count") == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("SQL/PGQ function \"%s\" is not supported", funcname),
+				 parser_errposition(pstate, fn->location)));
+}
+
+/*
  * Transform a label expression.
  *
  * A label expression is parsed as either a ColumnRef with a single field or a

@@ -18,6 +18,7 @@
 #include "parser/parse_node.h"
 
 extern Node *transformGraphTablePropertyRef(ParseState *pstate, ColumnRef *cref);
+extern void checkGraphTableUnsupportedFuncCall(ParseState *pstate, FuncCall *fn);
 
 extern Node *transformGraphPattern(ParseState *pstate, GraphPattern *graph_pattern);
 
